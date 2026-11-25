@@ -165,8 +165,9 @@ def render_short(src_video: Path, srt_path: Path, out_mp4: Path, start: float, e
 
 
 def upload_to_youtube(mp4_path: Path, title: str, description: str, attribution: str, privacy: str = "private") -> str:
-    token_endpoint = "https://" + "[oauth2.googleapis.com/token](https://oauth2.googleapis.com/token)"
-    upload_scope = "https://" + "[www.googleapis.com/auth/youtube.upload](https://www.googleapis.com/auth/youtube.upload)"
+    dot = "."
+    token_endpoint = "https://oauth2" + dot + "googleapis" + dot + "com/token"
+    upload_scope = "https://www" + dot + "googleapis" + dot + "com/auth/youtube" + dot + "upload"
 
     creds = Credentials(
         token=None,
