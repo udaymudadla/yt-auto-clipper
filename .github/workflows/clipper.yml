@@ -27,6 +27,7 @@ jobs:
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
           SOURCE_FEEDS_JSON: ${{ secrets.SOURCE_FEEDS_JSON }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           YT_PRIVACY_STATUS: "private"
         run: python clipper.py
       - name: Save processed state
