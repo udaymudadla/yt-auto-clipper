@@ -1,7 +1,7 @@
 import json
 import os
 import subprocess
-import urllib.request
+import requests
 from pathlib import Path
 from faster_whisper import WhisperModel
 from google import genai
@@ -26,15 +26,18 @@ def save_processed(items: list[str]) -> None:
 
 def download_source(url: str, dest: Path) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=180) as resp, open(dest, "wb") as f:
-        while True:
-            chunk = resp.read(262144)
-            if not chunk:
-                break
-            f.write(chunk)
+    headers = {"User-Agent": "Mozilla/5.0"}
+    gh_token = os.environ.get("GITHUB_TOKEN")
+    if gh_token and "github.com" in url:
+        headers["Authorization"] = f"Bearer {gh_token}"
+        headers["Accept"] = "application/octet-stream"
+    with requests.get(url, headers=headers, stream=True, allow_redirects=True, timeout=180) as resp:
+        resp.raise_for_status()
+        with open(dest, "wb") as f:
+            for chunk in resp.iter_content(chunk_size=262144):
+                if chunk:
+                    f.write(chunk)
     return dest
-
 
 def transcribe(video_path: Path) -> list[dict]:
     model = WhisperModel("base", device="cpu", compute_type="int8")
