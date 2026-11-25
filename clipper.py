@@ -28,11 +28,11 @@ def save_processed(items: list[str]) -> None:
 def download_source(url: str, dest: Path) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     headers = {"User-Agent": "Mozilla/5.0"}
-    gh_token = os.environ.get("GITHUB_TOKEN")
+    gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
 
     match = re.match(
         r"^https?://github\.com/([^/]+)/([^/]+)/releases/download/([^/]+)/(.+)$",
-        url,
+        url.strip(),
     )
     if match and gh_token:
         owner, repo, tag, asset_name = match.groups()
@@ -68,7 +68,7 @@ def download_source(url: str, dest: Path) -> Path:
         headers["Authorization"] = f"Bearer {gh_token}"
         headers["Accept"] = "application/octet-stream"
 
-    with requests.get(url, headers=headers, stream=True, allow_redirects=True, timeout=180) as resp:
+    with requests.get(url.strip(), headers=headers, stream=True, allow_redirects=True, timeout=180) as resp:
         resp.raise_for_status()
         with open(dest, "wb") as f:
             for chunk in resp.iter_content(chunk_size=262144):
@@ -89,7 +89,7 @@ def transcribe(video_path: Path) -> list[dict]:
 
 def pick_clip(transcript: list[dict], source_title: str) -> dict:
     client = genai.Client(
-        api_key=os.environ["GEMINI_API_KEY"],
+        api_key=os.environ["GEMINI_API_KEY"].strip(),
         http_options={"api_version": "v1beta"},
     )
     prompt = f"""
@@ -165,13 +165,16 @@ def render_short(src_video: Path, srt_path: Path, out_mp4: Path, start: float, e
 
 
 def upload_to_youtube(mp4_path: Path, title: str, description: str, attribution: str, privacy: str = "private") -> str:
+    token_endpoint = "https://" + "[oauth2.googleapis.com/token](https://oauth2.googleapis.com/token)"
+    upload_scope = "https://" + "[www.googleapis.com/auth/youtube.upload](https://www.googleapis.com/auth/youtube.upload)"
+
     creds = Credentials(
         token=None,
-        refresh_token=os.environ["YT_REFRESH_TOKEN"],
-        token_uri="[https://oauth2.googleapis.com/token](https://oauth2.googleapis.com/token)",
-        client_id=os.environ["YT_CLIENT_ID"],
-        client_secret=os.environ["YT_CLIENT_SECRET"],
-        scopes=["[https://www.googleapis.com/auth/youtube.upload](https://www.googleapis.com/auth/youtube.upload)"],
+        refresh_token=os.environ["YT_REFRESH_TOKEN"].strip(),
+        token_uri=token_endpoint,
+        client_id=os.environ["YT_CLIENT_ID"].strip(),
+        client_secret=os.environ["YT_CLIENT_SECRET"].strip(),
+        scopes=[upload_scope],
     )
     youtube = build("youtube", "v3", credentials=creds)
 
@@ -189,10 +192,8 @@ def upload_to_youtube(mp4_path: Path, title: str, description: str, attribution:
         },
     }
 
-    media = MediaFileUpload(
-        str(mp4_path), mimetype="video/mp4", resumable=True)
-    request = youtube.videos().insert(
-        part="snippet,status", body=body, media_body=media)
+    media = MediaFileUpload(str(mp4_path), mimetype="video/mp4", resumable=True)
+    request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
     response = None
     while response is None:
         _, response = request.next_chunk()
@@ -200,13 +201,11 @@ def upload_to_youtube(mp4_path: Path, title: str, description: str, attribution:
 
 
 def main() -> None:
-    raw_sources = os.environ.get("SOURCE_FEEDS_JSON", "[]")
-    print(f"Loaded SOURCE_FEEDS_JSON length: {len(raw_sources)}")
+    raw_sources = os.environ.get("SOURCE_FEEDS_JSON", "[]").strip()
     sources = json.loads(raw_sources)
     processed = load_processed()
-    print(f"Sources count: {len(sources)}, Processed items: {processed}")
     processed_set = set(processed)
-    privacy = os.environ.get("YT_PRIVACY_STATUS", "private")
+    privacy = os.environ.get("YT_PRIVACY_STATUS", "private").strip() or "private"
 
     for item in sources:
         vid_id = item["id"]
