@@ -2,8 +2,8 @@ import json
 import os
 import re
 import subprocess
-import requests
 from pathlib import Path
+import requests
 from faster_whisper import WhisperModel
 from google import genai
 from google.genai import types
@@ -88,7 +88,10 @@ def transcribe(video_path: Path) -> list[dict]:
 
 
 def pick_clip(transcript: list[dict], source_title: str) -> dict:
-    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+    client = genai.Client(
+        api_key=os.environ["GEMINI_API_KEY"],
+        http_options={"api_version": "v1beta"},
+    )
     prompt = f"""
 Pick ONE high-retention standalone segment (45 to 75 seconds) from this transcript for a YouTube Short.
 Start on a strong hook in the first 3 seconds and end on a complete sentence.
@@ -108,7 +111,12 @@ Transcript:
             temperature=0.3,
         ),
     )
-    return json.loads(resp.text)
+    text = resp.text.strip()
+    if text.startswith("```"):
+        text = text.strip("`")
+        if text.startswith("json"):
+            text = text[4:].strip()
+    return json.loads(text)
 
 
 def build_srt(transcript: list[dict], start: float, end: float, srt_path: Path) -> None:
@@ -160,10 +168,10 @@ def upload_to_youtube(mp4_path: Path, title: str, description: str, attribution:
     creds = Credentials(
         token=None,
         refresh_token=os.environ["YT_REFRESH_TOKEN"],
-        token_uri="https://oauth2.googleapis.com/token",
+        token_uri="[https://oauth2.googleapis.com/token](https://oauth2.googleapis.com/token)",
         client_id=os.environ["YT_CLIENT_ID"],
         client_secret=os.environ["YT_CLIENT_SECRET"],
-        scopes=["https://www.googleapis.com/auth/youtube.upload"],
+        scopes=["[https://www.googleapis.com/auth/youtube.upload](https://www.googleapis.com/auth/youtube.upload)"],
     )
     youtube = build("youtube", "v3", credentials=creds)
 
