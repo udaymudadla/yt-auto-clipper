@@ -1,0 +1,8 @@
+*.mp4
+*.srt
+*.wav
+work/
+__pycache__/
+.venv/
+client_secret.json
+auth_once.py
