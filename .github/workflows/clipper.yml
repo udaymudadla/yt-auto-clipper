@@ -2,7 +2,7 @@ name: Autonomous YouTube Short Clipper
 
 on:
   schedule:
-    - cron: "0 10 * * *"
+    - cron: "0 14 * * *"
   workflow_dispatch:
 
 permissions:
@@ -12,30 +12,50 @@ jobs:
   clip-and-upload:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Install FFmpeg
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Setup Deno (JS runtime for yt-dlp)
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Start PO Token Provider (bgutil)
+        run: |
+          docker run --name bgutil-provider -d --init \
+            -p 127.0.0.1:4416:4416 \
+            brainicism/bgutil-ytdlp-pot-provider:2.0.2
+
+      - name: Install ffmpeg and fonts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-montserrat
+
       - name: Install Python packages
-        run: pip install -r requirements.txt
+        run: |
+          pip install --upgrade pip
+          pip install "yt-dlp[default]" bgutil-ytdlp-pot-provider==2.0.2 faster-whisper google-genai google-api-python-client google-auth-oauthlib requests
+
       - name: Run clipper
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
-          SOURCE_FEEDS_JSON: ${{ secrets.SOURCE_FEEDS_JSON }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SOURCE_CHANNELS_JSON: ${{ secrets.SOURCE_CHANNELS_JSON }}
+          YT_COOKIES_TXT: ${{ secrets.YT_COOKIES_TXT }}
           YT_PRIVACY_STATUS: "private"
         run: python clipper.py
+
       - name: Save processed state
         run: |
           git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
           git add processed.json
-          if ! git diff --staged --quiet; then
-            git commit -m "chore: update processed.json"
-            git push
-          fi
+          git diff --cached --quiet || git commit -m "Update processed.json"
+          git push
