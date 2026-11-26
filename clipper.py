@@ -25,6 +25,12 @@ FRESH_DAYS = 5
 MIN_DURATION_SEC = 120
 MAX_DURATION_SEC = 21600  # Allow up to 6-hour livestreams/VODs
 
+# Creators that speak Hindi/Hinglish and should post without bottom captions
+HINDI_NO_CAPTION_IDS = {
+    "UCwA3yPBSbZpwse6Q0aA2LPg",  # PAYAL GAMING
+    "UCAov2BBv1ZJav0c_yHEciAw",  # Samay Raina
+}
+
 SCHEDULE_TO_SLOT = {
     "0 8 * * *": 1,     # 08:00 AM Berlin -> Asmongold TV
     "30 13 * * *": 2,   # 01:30 PM Berlin -> PAYAL GAMING
@@ -55,6 +61,17 @@ def load_state() -> dict:
 
 def save_state(state: dict) -> None:
     STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+def get_creator_settings(channel: dict) -> tuple[str, bool]:
+    channel_id = channel.get("channel_id", "").strip()
+    is_hindi_creator = channel_id in HINDI_NO_CAPTION_IDS
+    default_lang = "hi" if is_hindi_creator else "en"
+    default_captions = not is_hindi_creator
+
+    language = str(channel.get("language", default_lang)).strip() or default_lang
+    include_captions = bool(channel.get("captions", default_captions))
+    return language, include_captions
 
 
 def ensure_caption_font() -> str:
@@ -164,7 +181,6 @@ def fetch_archive_viral_videos(
     ]
     watch_base = f"https://www{dot}youtube{dot}com/watch?v="
 
-    # Scan channel tabs without cookies to protect session reputation
     ydl_opts = {
         "extract_flat": True,
         "playlistend": 35,
@@ -297,16 +313,24 @@ def download_youtube_video(video_url: str, dest: Path, cookies_path: Path | None
     )
 
 
-def transcribe(video_path: Path) -> list[dict]:
+def transcribe(
+    video_path: Path, language: str = "en", need_word_timestamps: bool = True
+) -> list[dict]:
     model = WhisperModel("base", device="cpu", compute_type="int8")
-    segments, _ = model.transcribe(str(video_path), vad_filter=True, word_timestamps=True)
+    segments, _ = model.transcribe(
+        str(video_path),
+        language=language,
+        task="transcribe",
+        vad_filter=True,
+        word_timestamps=need_word_timestamps,
+    )
     result = []
     for s in segments:
         text = s.text.strip()
         if not text:
             continue
         words = []
-        if getattr(s, "words", None):
+        if need_word_timestamps and getattr(s, "words", None):
             for w in s.words:
                 w_text = w.word.strip()
                 if w_text:
@@ -324,7 +348,9 @@ def transcribe(video_path: Path) -> list[dict]:
     return result
 
 
-def pick_clip(transcript: list[dict], source_title: str, creator_name: str) -> dict:
+def pick_clip(
+    transcript: list[dict], source_title: str, creator_name: str, language: str = "en"
+) -> dict:
     client = genai.Client(
         api_key=os.environ["GEMINI_API_KEY"].strip(),
         http_options={"api_version": "v1beta"},
@@ -333,10 +359,19 @@ def pick_clip(transcript: list[dict], source_title: str, creator_name: str) -> d
         {"start": seg["start"], "end": seg["end"], "text": seg["text"]}
         for seg in transcript
     ]
+
+    lang_rule = ""
+    if language != "en":
+        lang_rule = (
+            "IMPORTANT: The transcript is in the creator's native language (Hindi/Hinglish). "
+            "Judge comedy punchlines, crowd reactions, gaming clutches, and 'wow' moments directly in Hindi/Hinglish—do NOT prefer English lines over Hindi lines. "
+            "Write hook_banner, title, and description in punchy, natural English/Hinglish for high CTR.\n"
+        )
+
     prompt = f"""
 Pick ONE high-retention standalone segment (45 to 65 seconds) from this transcript for a YouTube Short.
 Start on a strong curiosity hook in the first 3 seconds and end on a complete, satisfying thought.
-Analyze what actually happens in this specific clip and generate 7 unique, high-reach hashtags tailored to the clip's exact topic, emotion, creator, and viral Shorts discovery.
+{lang_rule}Analyze what actually happens in this specific clip and generate 7 unique, high-reach hashtags tailored to the clip's exact topic, emotion, creator, and viral Shorts discovery.
 Do NOT include any uploader personal names in any field.
 
 Creator: {creator_name}
@@ -353,7 +388,7 @@ Return ONLY valid JSON matching this schema:
 }}
 
 Transcript:
-{json.dumps(compact_transcript)}
+{json.dumps(compact_transcript, ensure_ascii=False)}
 """
     attempts = [
         ("gemini-2.5-flash", 10),
@@ -445,7 +480,14 @@ def format_caption_line(words: list[str]) -> str:
     return anim_tag + " ".join(styled_words)
 
 
-def build_ass(transcript: list[dict], start: float, end: float, hook_banner: str, ass_path: Path) -> None:
+def build_ass(
+    transcript: list[dict],
+    start: float,
+    end: float,
+    hook_banner: str,
+    ass_path: Path,
+    include_captions: bool = True,
+) -> None:
     def fmt(sec: float) -> str:
         total_cs = max(0, int(round(sec * 100)))
         cs = total_cs % 100
@@ -456,56 +498,6 @@ def build_ass(transcript: list[dict], start: float, end: float, hook_banner: str
         return f"{h}:{m:02}:{s:02}.{cs:02}"
 
     clip_len = max(0.1, end - start)
-    word_items = []
-    for seg in transcript:
-        if seg["end"] <= start or seg["start"] >= end:
-            continue
-        seg_words = seg.get("words") or []
-        if seg_words:
-            for w in seg_words:
-                if w["end"] <= start or w["start"] >= end:
-                    continue
-                word_items.append({
-                    "word": w["word"],
-                    "start": max(0.0, w["start"] - start),
-                    "end": min(clip_len, w["end"] - start),
-                })
-        else:
-            tokens = seg["text"].split()
-            if not tokens:
-                continue
-            r_start = max(0.0, seg["start"] - start)
-            r_end = min(clip_len, seg["end"] - start)
-            step = (r_end - r_start) / len(tokens)
-            for idx, tok in enumerate(tokens):
-                word_items.append({
-                    "word": tok,
-                    "start": r_start + idx * step,
-                    "end": r_start + (idx + 1) * step,
-                })
-
-    chunks = []
-    buf = []
-    for item in word_items:
-        if item["end"] <= item["start"]:
-            continue
-        buf.append(item)
-        joined = " ".join(x["word"] for x in buf)
-        ends_phrase = item["word"][-1] in ".?!,;:"
-        if len(buf) >= 3 or len(joined) >= 18 or ends_phrase:
-            chunks.append({
-                "start": buf[0]["start"],
-                "end": buf[-1]["end"],
-                "words": [x["word"] for x in buf],
-            })
-            buf = []
-    if buf:
-        chunks.append({
-            "start": buf[0]["start"],
-            "end": buf[-1]["end"],
-            "words": [x["word"] for x in buf],
-        })
-
     font_name = ensure_caption_font()
     header = f"""[Script Info]
 ScriptType: v4.00+
@@ -527,15 +519,66 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     if clean_banner:
         events.append(f"Dialogue: 1,0:00:00.00,{fmt(clip_len)},HookBanner,,0,0,0,,{clean_banner}")
 
-    for idx, ch in enumerate(chunks):
-        c_start = ch["start"]
-        next_start = chunks[idx + 1]["start"] if idx + 1 < len(chunks) else clip_len
-        c_end = min(next_start, max(ch["end"], c_start + 0.18))
-        if c_end <= c_start:
-            continue
-        styled_line = format_caption_line(ch["words"])
-        if styled_line:
-            events.append(f"Dialogue: 0,{fmt(c_start)},{fmt(c_end)},Default,,0,0,0,,{styled_line}")
+    if include_captions:
+        word_items = []
+        for seg in transcript:
+            if seg["end"] <= start or seg["start"] >= end:
+                continue
+            seg_words = seg.get("words") or []
+            if seg_words:
+                for w in seg_words:
+                    if w["end"] <= start or w["start"] >= end:
+                        continue
+                    word_items.append({
+                        "word": w["word"],
+                        "start": max(0.0, w["start"] - start),
+                        "end": min(clip_len, w["end"] - start),
+                    })
+            else:
+                tokens = seg["text"].split()
+                if not tokens:
+                    continue
+                r_start = max(0.0, seg["start"] - start)
+                r_end = min(clip_len, seg["end"] - start)
+                step = (r_end - r_start) / len(tokens)
+                for idx, tok in enumerate(tokens):
+                    word_items.append({
+                        "word": tok,
+                        "start": r_start + idx * step,
+                        "end": r_start + (idx + 1) * step,
+                    })
+
+        chunks = []
+        buf = []
+        for item in word_items:
+            if item["end"] <= item["start"]:
+                continue
+            buf.append(item)
+            joined = " ".join(x["word"] for x in buf)
+            ends_phrase = item["word"][-1] in ".?!,;:"
+            if len(buf) >= 3 or len(joined) >= 18 or ends_phrase:
+                chunks.append({
+                    "start": buf[0]["start"],
+                    "end": buf[-1]["end"],
+                    "words": [x["word"] for x in buf],
+                })
+                buf = []
+        if buf:
+            chunks.append({
+                "start": buf[0]["start"],
+                "end": buf[-1]["end"],
+                "words": [x["word"] for x in buf],
+            })
+
+        for idx, ch in enumerate(chunks):
+            c_start = ch["start"]
+            next_start = chunks[idx + 1]["start"] if idx + 1 < len(chunks) else clip_len
+            c_end = min(next_start, max(ch["end"], c_start + 0.18))
+            if c_end <= c_start:
+                continue
+            styled_line = format_caption_line(ch["words"])
+            if styled_line:
+                events.append(f"Dialogue: 0,{fmt(c_start)},{fmt(c_end)},Default,,0,0,0,,{styled_line}")
 
     ass_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
 
@@ -597,6 +640,7 @@ def upload_to_youtube(
     creator: str = "",
     source_url: str = "",
     hashtags: list[str] | None = None,
+    default_audio_lang: str = "en",
     privacy: str = "private",
 ) -> str:
     dot = "."
@@ -628,6 +672,7 @@ def upload_to_youtube(
             "description": full_desc,
             "tags": api_tags[:15],
             "categoryId": "24",
+            "defaultAudioLanguage": default_audio_lang,
         },
         "status": {
             "privacyStatus": privacy,
@@ -652,7 +697,11 @@ def main() -> None:
 
     target_channel, active_slot = resolve_target_channel(channels, state)
     creator_name = target_channel.get("creator", "").strip()
-    print(f"Active Slot {active_slot} -> Creator: {creator_name}")
+    lang_code, include_captions = get_creator_settings(target_channel)
+    print(
+        f"Active Slot {active_slot} -> Creator: {creator_name} | "
+        f"Lang: {lang_code} | Burned-in captions: {include_captions}"
+    )
 
     candidates, used_mode = build_creator_candidate_queue(target_channel, state)
     if not candidates:
@@ -674,18 +723,29 @@ def main() -> None:
                 break
             continue
 
-        transcript = transcribe(src_file)
+        transcript = transcribe(
+            src_file, language=lang_code, need_word_timestamps=include_captions
+        )
         if not transcript:
             continue
 
-        clip = pick_clip(transcript, item.get("title", vid_id), creator_name)
+        clip = pick_clip(
+            transcript, item.get("title", vid_id), creator_name, language=lang_code
+        )
         start, end = float(clip["start"]), float(clip["end"])
         if end <= start:
             continue
 
         ass_path = WORK_DIR / f"{vid_id}.ass"
         out_mp4 = WORK_DIR / f"{vid_id}_short.mp4"
-        build_ass(transcript, start, end, clip.get("hook_banner", ""), ass_path)
+        build_ass(
+            transcript,
+            start,
+            end,
+            clip.get("hook_banner", ""),
+            ass_path,
+            include_captions=include_captions,
+        )
         render_short(src_file, ass_path, out_mp4, start, end)
 
         yt_id = upload_to_youtube(
@@ -695,6 +755,7 @@ def main() -> None:
             creator=creator_name,
             source_url=item.get("source_url", ""),
             hashtags=clip.get("hashtags", []),
+            default_audio_lang=lang_code,
             privacy=privacy,
         )
         print(
