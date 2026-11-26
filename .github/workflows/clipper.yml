@@ -26,6 +26,11 @@ on:
 
 permissions:
   contents: write
+  issues: write
+
+concurrency:
+  group: youtube-short-clipper
+  cancel-in-progress: false
 
 jobs:
   clip-and-upload:
@@ -70,10 +75,32 @@ jobs:
           YT_COOKIES_TXT: ${{ secrets.YT_COOKIES_TXT }}
           TRIGGER_SCHEDULE: ${{ github.event.schedule }}
           MANUAL_SLOT: ${{ github.event.inputs.slot }}
-          YT_PRIVACY_STATUS: "private"
+          YT_PRIVACY_STATUS: "public"
         run: python clipper.py
 
+      - name: Alert if YouTube cookies are expiring or invalid
+        if: always() && hashFiles('work/cookie_alert.txt') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          MSG=$(cat work/cookie_alert.txt)
+          OPEN_COUNT=$(gh issue list --state open --label "cookie-alert" --json number --jq 'length' 2>/dev/null || echo "0")
+          if [ "$OPEN_COUNT" -eq "0" ]; then
+            gh label create "cookie-alert" --color "D93F0B" --description "YT_COOKIES_TXT refresh needed" 2>/dev/null || true
+            gh issue create \
+              --title "Action Required: Refresh YT_COOKIES_TXT" \
+              --label "cookie-alert" \
+              --body "$MSG
+
+          **How to refresh (takes 30 seconds):**
+          1. Open your dedicated throwaway Chrome profile and navigate to \`https://www.youtube.com/robots.txt\` in a single tab.
+          2. Open **Get cookies.txt LOCALLY** (Netscape format) and click **Copy**.
+          3. Close that Chrome window immediately without signing out.
+          4. Paste into **Settings → Secrets and variables → Actions → \`YT_COOKIES_TXT\`**, then close this issue."
+          fi
+
       - name: Save processed state
+        if: success()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
