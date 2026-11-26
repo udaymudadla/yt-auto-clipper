@@ -322,7 +322,7 @@ def build_creator_candidate_queue(channel: dict, state: dict) -> tuple[list[dict
 
 def download_youtube_video(video_url: str, dest: Path, cookies_path: Path | None) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    base_opts = {
+    opts = {
         "format": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best",
         "merge_output_format": "mp4",
         "outtmpl": str(dest),
@@ -331,46 +331,32 @@ def download_youtube_video(video_url: str, dest: Path, cookies_path: Path | None
         "no_warnings": True,
         "sleep_requests": 2,
         "match_filter": yt_dlp.utils.match_filter_func(
-            f"duration >= {MIN_DURATION_SEC} & duration <= {MAX_DURATION_SEC}"
+            f"!is_live & duration >= {MIN_DURATION_SEC} & duration <= {MAX_DURATION_SEC}"
         ),
     }
 
-    attempts = []
     if cookies_path and cookies_path.exists():
-        cookie_opts = dict(base_opts)
-        cookie_opts["cookiefile"] = str(cookies_path)
-        attempts.append(("cookies", cookie_opts))
+        opts["cookiefile"] = str(cookies_path)
+    else:
+        opts["extractor_args"] = {"youtube": {"player_client": ["mweb", "tv"]}}
 
-    pot_opts = dict(base_opts)
-    pot_opts["extractor_args"] = {"youtube": {"player_client": ["mweb", "tv"]}}
-    attempts.append(("po_token_fallback", pot_opts))
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.download([video_url])
+    except Exception as exc:
+        msg = str(exc).lower()
+        if ("sign in to confirm" in msg or "not a bot" in msg) and cookies_path and cookies_path.exists():
+            write_cookie_alert(
+                "YouTube rejected `YT_COOKIES_TXT` with a bot-verification prompt during download. "
+                "Please export fresh cookies and update the `YT_COOKIES_TXT` secret."
+            )
+        raise
 
-    last_exc = None
-    for mode, opts in attempts:
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                ydl.download([video_url])
-            if dest.exists():
-                return dest
-        except Exception as exc:
-            last_exc = exc
-            msg = str(exc).lower()
-            if "sign in to confirm" in msg or "not a bot" in msg:
-                if mode == "cookies":
-                    write_cookie_alert(
-                        "YouTube rejected `YT_COOKIES_TXT` with a bot-verification prompt during download. "
-                        "Please export fresh cookies and update the `YT_COOKIES_TXT` secret."
-                    )
-                print(f"[{mode}] Bot-check triggered for {video_url}, trying fallback...")
-                continue
-            raise
-
-    if last_exc:
-        raise last_exc
-    raise RuntimeError(
-        f"Filtered out or failed download (must be 2m-6h non-live VOD): {video_url}"
-    )
-
+    if not dest.exists():
+        raise RuntimeError(
+            f"Filtered out (live stream or outside 2m-6h duration): {video_url}"
+        )
+    return dest
 
 def transcribe(
     video_path: Path, language: str = "en", need_word_timestamps: bool = True
