@@ -2,8 +2,10 @@ import json
 import os
 import re
 import subprocess
+import xml.etree.ElementTree as ET
 from pathlib import Path
 import requests
+import yt_dlp
 from faster_whisper import WhisperModel
 from google import genai
 from google.genai import types
@@ -13,6 +15,7 @@ from googleapiclient.http import MediaFileUpload
 
 STATE_FILE = Path("processed.json")
 WORK_DIR = Path("work")
+COOKIES_FILE = WORK_DIR / "cookies.txt"
 
 STOPWORDS = {
     "a", "an", "the", "and", "or", "but", "if", "then", "so", "to", "of",
@@ -32,83 +35,87 @@ def save_processed(items: list[str]) -> None:
 
 
 def ensure_caption_font() -> str:
-    def installed_families() -> str:
-        res = subprocess.run(
-            ["fc-list", ":", "family"], capture_output=True, text=True, check=False
-        )
-        return res.stdout or ""
-
-    families = installed_families()
-    if "Montserrat" not in families:
-        subprocess.run(
-            ["sudo", "apt-get", "update", "-qq"],
-            capture_output=True,
-            timeout=60,
-            check=False,
-        )
-        subprocess.run(
-            ["sudo", "apt-get", "install", "-y", "-qq", "fonts-montserrat"],
-            capture_output=True,
-            timeout=60,
-            check=False,
-        )
-        families = installed_families()
-
+    res = subprocess.run(
+        ["fc-list", ":", "family"], capture_output=True, text=True, check=False
+    )
+    families = res.stdout or ""
     for candidate in ("Montserrat", "DejaVu Sans", "Liberation Sans"):
         if candidate in families:
             return candidate
     return "Liberation Sans"
 
 
-def download_source(url: str, dest: Path) -> Path:
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    headers = {"User-Agent": "Mozilla/5.0"}
-    gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
+def prepare_cookies() -> Path | None:
+    raw_cookies = os.environ.get("YT_COOKIES_TXT", "").strip()
+    if not raw_cookies:
+        return None
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    COOKIES_FILE.write_text(raw_cookies + "\n", encoding="utf-8")
+    return COOKIES_FILE
 
-    match = re.match(
-        r"^https?://github\.com/([^/]+)/([^/]+)/releases/download/([^/]+)/(.+)$",
-        url.strip(),
-    )
-    if match and gh_token:
-        owner, repo, tag, asset_name = match.groups()
-        api_headers = {
-            "Authorization": f"Bearer {gh_token}",
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-        }
-        rel_resp = requests.get(
-            f"https://api.github.com/repos/{owner}/{repo}/releases/tags/{tag}",
-            headers=api_headers,
-            timeout=60,
-        )
-        rel_resp.raise_for_status()
-        assets = rel_resp.json().get("assets", [])
-        asset = next((a for a in assets if a.get("name") == asset_name), None)
-        if asset and asset.get("url"):
-            dl_headers = {
-                "Authorization": f"Bearer {gh_token}",
-                "Accept": "application/octet-stream",
-            }
-            with requests.get(
-                asset["url"], headers=dl_headers, stream=True, allow_redirects=True, timeout=180
-            ) as resp:
-                resp.raise_for_status()
-                with open(dest, "wb") as f:
-                    for chunk in resp.iter_content(chunk_size=262144):
-                        if chunk:
-                            f.write(chunk)
-            return dest
 
-    if gh_token and "github.com" in url:
-        headers["Authorization"] = f"Bearer {gh_token}"
-        headers["Accept"] = "application/octet-stream"
+def fetch_channel_candidates(channels: list[dict], processed_set: set[str]) -> list[dict]:
+    dot = "."
+    feed_base = "https://www" + dot + "youtube" + dot + "com/feeds/videos" + dot + "xml?channel_id="
+    watch_base = "https://www" + dot + "youtube" + dot + "com/watch?v="
+    ns = {
+        "atom": "http://www" + dot + "w3" + dot + "org/2005/Atom",
+        "yt": "http://www" + dot + "youtube" + dot + "com/xml/schemas/2015",
+    }
 
-    with requests.get(url.strip(), headers=headers, stream=True, allow_redirects=True, timeout=180) as resp:
+    candidates = []
+    for ch in channels:
+        channel_id = ch.get("channel_id", "").strip()
+        if not channel_id:
+            continue
+        resp = requests.get(feed_base + channel_id, timeout=30)
         resp.raise_for_status()
-        with open(dest, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=262144):
-                if chunk:
-                    f.write(chunk)
+        root = ET.fromstring(resp.text)
+
+        feed_author = root.findtext("atom:author/atom:name", default="", namespaces=ns).strip()
+        creator_name = ch.get("creator", "").strip() or feed_author
+
+        for entry in root.findall("atom:entry", ns):
+            vid_id = entry.findtext("yt:videoId", default="", namespaces=ns).strip()
+            title = entry.findtext("atom:title", default="", namespaces=ns).strip()
+            link_el = entry.find("atom:link", ns)
+            href = link_el.attrib.get("href", "") if link_el is not None else ""
+
+            if not vid_id or vid_id in processed_set:
+                continue
+            # Skip existing Shorts in the channel feed
+            if "/shorts/" in href:
+                continue
+
+            candidates.append({
+                "id": vid_id,
+                "title": title or vid_id,
+                "creator": creator_name,
+                "source_url": watch_base + vid_id,
+            })
+            break  # Take the newest unprocessed long-form upload per channel
+    return candidates
+
+
+def download_youtube_video(video_url: str, dest: Path, cookies_path: Path | None) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    ydl_opts = {
+        "format": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best",
+        "merge_output_format": "mp4",
+        "outtmpl": str(dest),
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "match_filter": yt_dlp.utils.match_filter_func("duration >= 120 & duration <= 5400"),
+    }
+    if cookies_path and cookies_path.exists():
+        ydl_opts["cookiefile"] = str(cookies_path)
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        ydl.download([video_url])
+
+    if not dest.exists():
+        raise RuntimeError(f"Video skipped or failed download (must be 2m–90m long): {video_url}")
     return dest
 
 
@@ -149,12 +156,20 @@ def pick_clip(transcript: list[dict], source_title: str) -> dict:
         for seg in transcript
     ]
     prompt = f"""
-Pick ONE high-retention standalone segment (45 to 75 seconds) from this transcript for a YouTube Short.
-Start on a strong hook in the first 3 seconds and end on a complete sentence.
+Pick ONE high-retention standalone segment (45 to 65 seconds) from this transcript for a YouTube Short.
+Start on a strong curiosity hook in the first 3 seconds and end on a complete, satisfying thought.
+Do NOT include any personal names or uploader credits in any field.
+
 Source title: {source_title}
 
 Return ONLY valid JSON matching this schema:
-{{"start": 10.0, "end": 68.5, "title": "Punchy Short Title", "description": "2-sentence summary"}}
+{{
+  "start": 10.0,
+  "end": 62.5,
+  "hook_banner": "4 TO 6 WORD CURIOSITY HEADLINE",
+  "title": "Punchy High-CTR Short Title",
+  "description": "2-sentence engaging summary of the key insight."
+}}
 
 Transcript:
 {json.dumps(compact_transcript)}
@@ -164,7 +179,7 @@ Transcript:
         contents=prompt,
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
-            temperature=0.3,
+            temperature=0.35,
         ),
     )
     text = resp.text.strip()
@@ -208,7 +223,7 @@ def format_caption_line(words: list[str]) -> str:
     return anim_tag + " ".join(styled_words)
 
 
-def build_ass(transcript: list[dict], start: float, end: float, ass_path: Path) -> None:
+def build_ass(transcript: list[dict], start: float, end: float, hook_banner: str, ass_path: Path) -> None:
     def fmt(sec: float) -> str:
         total_cs = max(0, int(round(sec * 100)))
         cs = total_cs % 100
@@ -270,6 +285,8 @@ def build_ass(transcript: list[dict], start: float, end: float, ass_path: Path) 
         })
 
     font_name = ensure_caption_font()
+    # Captions sit at MarginV=470 (just below the centered 1080x608 16:9 video frame)
+    # HookBanner sits at Alignment=8, MarginV=370 (cleanly above the 16:9 video frame)
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
@@ -279,12 +296,17 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{font_name},66,&H00FFFFFF,&H000000FF,&H000A0A0A,&H90000000,-1,0,0,0,100,100,0.5,0,1,4.5,2.5,2,70,70,520,1
+Style: Default,{font_name},64,&H00FFFFFF,&H000000FF,&H000A0A0A,&H90000000,-1,0,0,0,100,100,0.5,0,1,4.5,2.5,2,70,70,470,1
+Style: HookBanner,{font_name},52,&H0018D8FF,&H000000FF,&H00000000,&HCC101010,-1,0,0,0,100,100,1.0,0,3,18,0,8,80,80,370,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     events = []
+    clean_banner = hook_banner.strip().upper().replace("{", "(").replace("}", ")")
+    if clean_banner:
+        events.append(f"Dialogue: 1,0:00:00.00,{fmt(clip_len)},HookBanner,,0,0,0,,{clean_banner}")
+
     for idx, ch in enumerate(chunks):
         c_start = ch["start"]
         next_start = chunks[idx + 1]["start"] if idx + 1 < len(chunks) else clip_len
@@ -300,9 +322,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 def render_short(src_video: Path, ass_path: Path, out_mp4: Path, start: float, end: float) -> None:
     duration = round(end - start, 2)
+    # 5-second rhythmic punch-in zoom cuts + blurred vertical background + ASS hook & captions
     vf = (
-        f"[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=20:5[bg];"
-        f"[0:v]scale=1080:-2:force_original_aspect_ratio=decrease[fg];"
+        f"[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=22:6[bg];"
+        f"[0:v]scale=1188:-2:force_original_aspect_ratio=decrease,"
+        f"crop='if(lt(mod(t\\,10)\\,5)\\,iw\\,round(iw/1.10/2)*2)':'if(lt(mod(t\\,10)\\,5)\\,ih\\,round(ih/1.10/2)*2)',"
+        f"scale=1080:-2[fg];"
         f"[bg][fg]overlay=(W-w)/2:(H-h)/2,"
         f"ass='{ass_path.as_posix()}'[v]"
     )
@@ -313,14 +338,41 @@ def render_short(src_video: Path, ass_path: Path, out_mp4: Path, start: float, e
         "-i", str(src_video),
         "-filter_complex", vf,
         "-map", "[v]", "-map", "0:a?",
-        "-c:v", "libx264", "-preset", "fast", "-crf", "23",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "22",
         "-c:a", "aac", "-b:a", "128k",
         str(out_mp4),
     ]
     subprocess.run(cmd, check=True)
 
 
-def upload_to_youtube(mp4_path: Path, title: str, description: str, attribution: str, privacy: str = "private") -> str:
+def build_description(summary: str, creator: str = "", source_url: str = "") -> str:
+    credit_name = creator.strip() or "the original creator"
+    lines = [
+        summary.strip(),
+        "",
+        f"Credits: Original video by {credit_name}",
+    ]
+    if source_url.strip():
+        lines.append(f"Watch full episode: {source_url.strip()}")
+    lines.extend([
+        "",
+        f"Copyright Disclaimer: All rights and credit for the original footage belong to {credit_name}. "
+        "This clip is shared under Fair Use (Section 107 of the Copyright Act 1976) for commentary, "
+        "education, and transformational highlight purposes. No copyright infringement is intended.",
+        "",
+        "#Shorts",
+    ])
+    return "\n".join(lines).strip()
+
+
+def upload_to_youtube(
+    mp4_path: Path,
+    title: str,
+    description: str,
+    creator: str = "",
+    source_url: str = "",
+    privacy: str = "private",
+) -> str:
     dot = "."
     token_endpoint = "https://oauth2" + dot + "googleapis" + dot + "com/token"
     upload_scope = "https://www" + dot + "googleapis" + dot + "com/auth/youtube" + dot + "upload"
@@ -336,7 +388,7 @@ def upload_to_youtube(mp4_path: Path, title: str, description: str, attribution:
     youtube = build("youtube", "v3", credentials=creds)
 
     short_title = title if "#Shorts" in title else f"{title} #Shorts"
-    full_desc = f"{description}\n\n{attribution}\n\n#Shorts".strip()
+    full_desc = build_description(description, creator=creator, source_url=source_url)
     body = {
         "snippet": {
             "title": short_title[:100],
@@ -358,18 +410,26 @@ def upload_to_youtube(mp4_path: Path, title: str, description: str, attribution:
 
 
 def main() -> None:
-    raw_sources = os.environ.get("SOURCE_FEEDS_JSON", "[]").strip()
-    sources = json.loads(raw_sources)
+    raw_channels = os.environ.get("SOURCE_CHANNELS_JSON", "[]").strip()
+    channels = json.loads(raw_channels)
     processed = load_processed()
     processed_set = set(processed)
     privacy = os.environ.get("YT_PRIVACY_STATUS", "private").strip() or "private"
+    cookies_path = prepare_cookies()
 
-    for item in sources:
+    candidates = fetch_channel_candidates(channels, processed_set)
+    print(f"Found {len(candidates)} unprocessed channel videos")
+
+    for item in candidates:
         vid_id = item["id"]
-        if vid_id in processed_set:
+        try:
+            src_file = download_youtube_video(
+                item["source_url"], WORK_DIR / f"{vid_id}.mp4", cookies_path
+            )
+        except Exception as exc:
+            print(f"Skipping {vid_id}: {exc}")
             continue
 
-        src_file = download_source(item["url"], WORK_DIR / f"{vid_id}.mp4")
         transcript = transcribe(src_file)
         if not transcript:
             continue
@@ -381,17 +441,18 @@ def main() -> None:
 
         ass_path = WORK_DIR / f"{vid_id}.ass"
         out_mp4 = WORK_DIR / f"{vid_id}_short.mp4"
-        build_ass(transcript, start, end, ass_path)
+        build_ass(transcript, start, end, clip.get("hook_banner", ""), ass_path)
         render_short(src_file, ass_path, out_mp4, start, end)
 
         yt_id = upload_to_youtube(
             out_mp4,
             clip["title"],
             clip["description"],
-            item.get("attribution", ""),
+            creator=item.get("creator", ""),
+            source_url=item.get("source_url", ""),
             privacy=privacy,
         )
-        print(f"Uploaded Short ID: {yt_id} from source {vid_id}")
+        print(f"Uploaded Short ID: {yt_id} from YouTube source {vid_id} ({item.get('creator', '')})")
 
         processed.append(vid_id)
         save_processed(processed)
