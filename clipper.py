@@ -20,6 +20,13 @@ from googleapiclient.http import MediaFileUpload
 STATE_FILE = Path("processed.json")
 WORK_DIR = Path("work")
 COOKIES_FILE = WORK_DIR / "cookies.txt"
+COOKIE_ALERT_FILE = WORK_DIR / "cookie_alert.txt"
+
+COOKIE_WARN_DAYS = 3
+CRITICAL_AUTH_COOKIES = {
+    "SID", "HSID", "SSID", "APISID", "SAPISID",
+    "__Secure-1PSID", "__Secure-3PSID", "__Secure-1PAPISID", "__Secure-3PAPISID",
+}
 
 FRESH_DAYS = 5
 MIN_DURATION_SEC = 120
@@ -85,12 +92,59 @@ def ensure_caption_font() -> str:
     return "Liberation Sans"
 
 
+def write_cookie_alert(message: str) -> None:
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    COOKIE_ALERT_FILE.write_text(message.strip() + "\n", encoding="utf-8")
+
+
+def check_cookie_expiry(cookies_path: Path) -> None:
+    now_ts = time.time()
+    earliest_exp = None
+    earliest_name = ""
+
+    for raw_line in cookies_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) < 7:
+            continue
+        domain, _, _, _, exp_str, name, _ = parts[:7]
+        if "youtube.com" not in domain and "google.com" not in domain:
+            continue
+        if name not in CRITICAL_AUTH_COOKIES:
+            continue
+        try:
+            exp_ts = int(exp_str)
+        except ValueError:
+            continue
+        if exp_ts > 0 and (earliest_exp is None or exp_ts < earliest_exp):
+            earliest_exp = exp_ts
+            earliest_name = name
+
+    if earliest_exp is None:
+        return
+
+    days_left = (earliest_exp - now_ts) / 86400.0
+    exp_date = datetime.fromtimestamp(earliest_exp, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    print(f"Cookie health check: earliest auth cookie ({earliest_name}) expires {exp_date} ({days_left:.1f} days left)")
+
+    if days_left <= COOKIE_WARN_DAYS:
+        status = "has expired" if days_left <= 0 else f"will expire in {max(0.1, days_left):.1f} days ({exp_date})"
+        write_cookie_alert(
+            f"Your YouTube authentication cookie (`{earliest_name}`) in `YT_COOKIES_TXT` {status}. "
+            "Refresh it soon to keep automated Shorts uploads running without interruption."
+        )
+
+
 def prepare_cookies() -> Path | None:
     raw_cookies = os.environ.get("YT_COOKIES_TXT", "").strip()
     if not raw_cookies:
+        write_cookie_alert("`YT_COOKIES_TXT` secret is empty. Add valid Netscape cookies to authenticate downloads.")
         return None
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     COOKIES_FILE.write_text(raw_cookies + "\n", encoding="utf-8")
+    check_cookie_expiry(COOKIES_FILE)
     return COOKIES_FILE
 
 
@@ -302,6 +356,11 @@ def download_youtube_video(video_url: str, dest: Path, cookies_path: Path | None
             last_exc = exc
             msg = str(exc).lower()
             if "sign in to confirm" in msg or "not a bot" in msg:
+                if mode == "cookies":
+                    write_cookie_alert(
+                        "YouTube rejected `YT_COOKIES_TXT` with a bot-verification prompt during download. "
+                        "Please export fresh cookies and update the `YT_COOKIES_TXT` secret."
+                    )
                 print(f"[{mode}] Bot-check triggered for {video_url}, trying fallback...")
                 continue
             raise
