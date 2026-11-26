@@ -2,12 +2,14 @@ import json
 import os
 import re
 import subprocess
+import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 import requests
 import yt_dlp
 from faster_whisper import WhisperModel
 from google import genai
+from google.genai import errors as genai_errors
 from google.genai import types
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
@@ -83,7 +85,6 @@ def fetch_channel_candidates(channels: list[dict], processed_set: set[str]) -> l
 
             if not vid_id or vid_id in processed_set:
                 continue
-            # Skip existing Shorts in the channel feed
             if "/shorts/" in href:
                 continue
 
@@ -93,7 +94,7 @@ def fetch_channel_candidates(channels: list[dict], processed_set: set[str]) -> l
                 "creator": creator_name,
                 "source_url": watch_base + vid_id,
             })
-            break  # Take the newest unprocessed long-form upload per channel
+            break
     return candidates
 
 
@@ -115,7 +116,7 @@ def download_youtube_video(video_url: str, dest: Path, cookies_path: Path | None
         ydl.download([video_url])
 
     if not dest.exists():
-        raise RuntimeError(f"Video skipped or failed download (must be 2m–90m long): {video_url}")
+        raise RuntimeError(f"Video skipped or failed download (must be 2m-90m long): {video_url}")
     return dest
 
 
@@ -174,14 +175,34 @@ Return ONLY valid JSON matching this schema:
 Transcript:
 {json.dumps(compact_transcript)}
 """
-    resp = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.35,
-        ),
-    )
+    attempts = [
+        ("gemini-2.5-flash", 10),
+        ("gemini-2.5-flash", 25),
+        ("gemini-2.5-flash", 45),
+        ("gemini-2.5-flash-lite", 10),
+        ("gemini-2.5-flash-lite", 20),
+    ]
+    last_err = None
+    resp = None
+    for model_name, wait_sec in attempts:
+        try:
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.35,
+                ),
+            )
+            break
+        except genai_errors.APIError as exc:
+            last_err = exc
+            print(f"Gemini {model_name} unavailable ({exc.code}), retrying in {wait_sec}s...")
+            time.sleep(wait_sec)
+
+    if resp is None:
+        raise RuntimeError(f"All Gemini attempts failed: {last_err}")
+
     text = resp.text.strip()
     if text.startswith("```"):
         text = text.strip("`")
@@ -285,8 +306,6 @@ def build_ass(transcript: list[dict], start: float, end: float, hook_banner: str
         })
 
     font_name = ensure_caption_font()
-    # Captions sit at MarginV=470 (just below the centered 1080x608 16:9 video frame)
-    # HookBanner sits at Alignment=8, MarginV=370 (cleanly above the 16:9 video frame)
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
@@ -322,7 +341,6 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 def render_short(src_video: Path, ass_path: Path, out_mp4: Path, start: float, end: float) -> None:
     duration = round(end - start, 2)
-    # 5-second rhythmic punch-in zoom cuts + blurred vertical background + ASS hook & captions
     vf = (
         f"[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=22:6[bg];"
         f"[0:v]scale=1188:-2:force_original_aspect_ratio=decrease,"
