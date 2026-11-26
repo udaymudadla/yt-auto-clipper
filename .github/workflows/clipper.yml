@@ -2,8 +2,27 @@ name: Autonomous YouTube Short Clipper
 
 on:
   schedule:
-    - cron: "0 14 * * *"
+    # Slot 1: 08:00 AM Germany Time -> Asmongold TV
+    - cron: "0 8 * * *"
+      timezone: "Europe/Berlin"
+    # Slot 2: 01:30 PM Germany Time -> PAYAL GAMING
+    - cron: "30 13 * * *"
+      timezone: "Europe/Berlin"
+    # Slot 3: 04:30 PM Germany Time -> Samay Raina
+    - cron: "30 16 * * *"
+      timezone: "Europe/Berlin"
+    # Slot 4: 08:00 PM Germany Time -> MrBeast
+    - cron: "0 20 * * *"
+      timezone: "Europe/Berlin"
+    # Slot 5: 11:30 PM Germany Time -> IShowSpeed
+    - cron: "30 23 * * *"
+      timezone: "Europe/Berlin"
   workflow_dispatch:
+    inputs:
+      slot:
+        description: "Creator slot (auto = round-robin, 1=Asmongold, 2=Payal, 3=Samay, 4=MrBeast, 5=IShowSpeed)"
+        required: false
+        default: "auto"
 
 permissions:
   contents: write
@@ -49,6 +68,8 @@ jobs:
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
           SOURCE_CHANNELS_JSON: ${{ secrets.SOURCE_CHANNELS_JSON }}
           YT_COOKIES_TXT: ${{ secrets.YT_COOKIES_TXT }}
+          TRIGGER_SCHEDULE: ${{ github.event.schedule }}
+          MANUAL_SLOT: ${{ github.event.inputs.slot }}
           YT_PRIVACY_STATUS: "private"
         run: python clipper.py
 
