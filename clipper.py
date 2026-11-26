@@ -4,6 +4,7 @@ import re
 import subprocess
 import time
 import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import requests
 import yt_dlp
@@ -19,6 +20,16 @@ STATE_FILE = Path("processed.json")
 WORK_DIR = Path("work")
 COOKIES_FILE = WORK_DIR / "cookies.txt"
 
+FRESH_DAYS = 5
+
+SCHEDULE_TO_SLOT = {
+    "0 8 * * *": 1,     # 08:00 AM Berlin -> Asmongold TV
+    "30 13 * * *": 2,   # 01:30 PM Berlin -> PAYAL GAMING
+    "30 16 * * *": 3,   # 04:30 PM Berlin -> Samay Raina
+    "0 20 * * *": 4,    # 08:00 PM Berlin -> MrBeast
+    "30 23 * * *": 5,   # 11:30 PM Berlin -> IShowSpeed
+}
+
 STOPWORDS = {
     "a", "an", "the", "and", "or", "but", "if", "then", "so", "to", "of",
     "in", "on", "at", "by", "for", "with", "is", "are", "was", "were", "be",
@@ -26,14 +37,21 @@ STOPWORDS = {
 }
 
 
-def load_processed() -> list[str]:
+def load_state() -> dict:
     if STATE_FILE.exists():
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-    return []
+        raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        if isinstance(raw, list):
+            return {"processed_ids": raw, "last_slot": 0, "creator_tier_toggle": {}}
+        if isinstance(raw, dict):
+            raw.setdefault("processed_ids", [])
+            raw.setdefault("last_slot", 0)
+            raw.setdefault("creator_tier_toggle", {})
+            return raw
+    return {"processed_ids": [], "last_slot": 0, "creator_tier_toggle": {}}
 
 
-def save_processed(items: list[str]) -> None:
-    STATE_FILE.write_text(json.dumps(items, indent=2), encoding="utf-8")
+def save_state(state: dict) -> None:
+    STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
 
 
 def ensure_caption_font() -> str:
@@ -56,46 +74,174 @@ def prepare_cookies() -> Path | None:
     return COOKIES_FILE
 
 
-def fetch_channel_candidates(channels: list[dict], processed_set: set[str]) -> list[dict]:
+def resolve_target_channel(channels: list[dict], state: dict) -> tuple[dict, int]:
+    total = len(channels)
+    if total == 0:
+        raise RuntimeError("SOURCE_CHANNELS_JSON is empty.")
+
+    sched = os.environ.get("TRIGGER_SCHEDULE", "").strip()
+    manual = os.environ.get("MANUAL_SLOT", "").strip().lower()
+
+    if sched in SCHEDULE_TO_SLOT:
+        slot = SCHEDULE_TO_SLOT[sched]
+    elif manual.isdigit() and 1 <= int(manual) <= total:
+        slot = int(manual)
+    else:
+        last_slot = int(state.get("last_slot", 0) or 0)
+        slot = (last_slot % total) + 1
+
+    for idx, ch in enumerate(channels, start=1):
+        if int(ch.get("slot", idx)) == slot:
+            return ch, slot
+
+    bounded = ((slot - 1) % total) + 1
+    return channels[bounded - 1], bounded
+
+
+def fetch_rss_videos(channel_id: str, creator_name: str, processed_set: set[str]) -> list[dict]:
     dot = "."
-    feed_base = "https://www" + dot + "youtube" + dot + "com/feeds/videos" + dot + "xml?channel_id="
+    feed_url = "https://www" + dot + "youtube" + dot + "com/feeds/videos" + dot + "xml?channel_id=" + channel_id
     watch_base = "https://www" + dot + "youtube" + dot + "com/watch?v="
     ns = {
         "atom": "http://www" + dot + "w3" + dot + "org/2005/Atom",
         "yt": "http://www" + dot + "youtube" + dot + "com/xml/schemas/2015",
+        "media": "http://search" + dot + "yahoo" + dot + "com/mrss/",
     }
 
-    candidates = []
-    for ch in channels:
-        channel_id = ch.get("channel_id", "").strip()
-        if not channel_id:
+    resp = requests.get(feed_url, timeout=30)
+    resp.raise_for_status()
+    root = ET.fromstring(resp.text)
+
+    feed_author = root.findtext("atom:author/atom:name", default="", namespaces=ns).strip()
+    resolved_creator = creator_name or feed_author
+    now_utc = datetime.now(timezone.utc)
+    cutoff_fresh = now_utc - timedelta(days=FRESH_DAYS)
+
+    items = []
+    for entry in root.findall("atom:entry", ns):
+        vid_id = entry.findtext("yt:videoId", default="", namespaces=ns).strip()
+        title = entry.findtext("atom:title", default="", namespaces=ns).strip()
+        published_str = entry.findtext("atom:published", default="", namespaces=ns).strip()
+        link_el = entry.find("atom:link", ns)
+        href = link_el.attrib.get("href", "") if link_el is not None else ""
+
+        if not vid_id or vid_id in processed_set or "/shorts/" in href:
             continue
-        resp = requests.get(feed_base + channel_id, timeout=30)
-        resp.raise_for_status()
-        root = ET.fromstring(resp.text)
 
-        feed_author = root.findtext("atom:author/atom:name", default="", namespaces=ns).strip()
-        creator_name = ch.get("creator", "").strip() or feed_author
+        stats_el = entry.find("media:group/media:community/media:statistics", ns)
+        views = int(stats_el.attrib.get("views", 0)) if stats_el is not None else 0
 
-        for entry in root.findall("atom:entry", ns):
-            vid_id = entry.findtext("yt:videoId", default="", namespaces=ns).strip()
-            title = entry.findtext("atom:title", default="", namespaces=ns).strip()
-            link_el = entry.find("atom:link", ns)
-            href = link_el.attrib.get("href", "") if link_el is not None else ""
+        pub_dt = None
+        if published_str:
+            try:
+                pub_dt = datetime.fromisoformat(published_str.replace("Z", "+00:00"))
+            except ValueError:
+                pub_dt = None
 
+        is_fresh = bool(pub_dt and pub_dt >= cutoff_fresh)
+        items.append({
+            "id": vid_id,
+            "title": title or vid_id,
+            "creator": resolved_creator,
+            "source_url": watch_base + vid_id,
+            "views": views,
+            "published_ts": pub_dt.timestamp() if pub_dt else 0.0,
+            "tier": "fresh" if is_fresh else "recent_viral",
+        })
+    return items
+
+
+def fetch_archive_viral_videos(
+    channel_id: str, creator_name: str, processed_set: set[str], cookies_path: Path | None
+) -> list[dict]:
+    dot = "."
+    videos_tab = f"https://www{dot}youtube{dot}com/channel/{channel_id}/videos"
+    watch_base = f"https://www{dot}youtube{dot}com/watch?v="
+
+    ydl_opts = {
+        "extract_flat": True,
+        "playlistend": 50,
+        "quiet": True,
+        "no_warnings": True,
+    }
+    if cookies_path and cookies_path.exists():
+        ydl_opts["cookiefile"] = str(cookies_path)
+
+    archive = []
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(videos_tab, download=False)
+        entries = (info or {}).get("entries") or []
+        for entry in entries:
+            if not entry:
+                continue
+            vid_id = str(entry.get("id", "")).strip()
             if not vid_id or vid_id in processed_set:
                 continue
-            if "/shorts/" in href:
+            duration = entry.get("duration")
+            if duration is not None and (duration < 120 or duration > 7200):
                 continue
-
-            candidates.append({
+            archive.append({
                 "id": vid_id,
-                "title": title or vid_id,
+                "title": (entry.get("title") or vid_id).strip(),
                 "creator": creator_name,
                 "source_url": watch_base + vid_id,
+                "views": int(entry.get("view_count") or 0),
+                "published_ts": 0.0,
+                "tier": "archive_viral",
             })
-            break
-    return candidates
+    except Exception as exc:
+        print(f"Archive metadata scan skipped for {creator_name}: {exc}")
+
+    archive.sort(key=lambda x: x["views"], reverse=True)
+    return archive
+
+
+def build_creator_candidate_queue(
+    channel: dict, state: dict, cookies_path: Path | None
+) -> tuple[list[dict], str]:
+    channel_id = channel["channel_id"].strip()
+    creator_name = channel.get("creator", "").strip()
+    processed_set = set(state.get("processed_ids", []))
+
+    rss_items = fetch_rss_videos(channel_id, creator_name, processed_set)
+    fresh = sorted(
+        [x for x in rss_items if x["tier"] == "fresh"],
+        key=lambda x: x["published_ts"],
+        reverse=True,
+    )
+    recent_viral = sorted(
+        [x for x in rss_items if x["tier"] == "recent_viral"],
+        key=lambda x: x["views"],
+        reverse=True,
+    )
+
+    rss_ids = {x["id"] for x in rss_items}
+    archive_viral = [
+        x for x in fetch_archive_viral_videos(channel_id, creator_name, processed_set, cookies_path)
+        if x["id"] not in rss_ids
+    ]
+
+    toggles = state.setdefault("creator_tier_toggle", {})
+    last_mode = toggles.get(channel_id, "archive_viral")
+    prefer_archive = last_mode == "recent_viral"
+
+    if prefer_archive:
+        secondary = archive_viral + recent_viral
+        next_mode = "archive_viral" if archive_viral else "recent_viral"
+    else:
+        secondary = recent_viral + archive_viral
+        next_mode = "recent_viral" if recent_viral else "archive_viral"
+
+    queue = fresh + secondary
+    if fresh:
+        next_mode = "fresh"
+
+    print(
+        f"[{creator_name}] Pool -> fresh: {len(fresh)}, recent_viral: {len(recent_viral)}, "
+        f"archive_viral: {len(archive_viral)} (mode: {next_mode})"
+    )
+    return queue, next_mode
 
 
 def download_youtube_video(video_url: str, dest: Path, cookies_path: Path | None) -> Path:
@@ -107,7 +253,7 @@ def download_youtube_video(video_url: str, dest: Path, cookies_path: Path | None
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
-        "match_filter": yt_dlp.utils.match_filter_func("duration >= 120 & duration <= 5400"),
+        "match_filter": yt_dlp.utils.match_filter_func("duration >= 120 & duration <= 7200"),
     }
     if cookies_path and cookies_path.exists():
         ydl_opts["cookiefile"] = str(cookies_path)
@@ -116,7 +262,7 @@ def download_youtube_video(video_url: str, dest: Path, cookies_path: Path | None
         ydl.download([video_url])
 
     if not dest.exists():
-        raise RuntimeError(f"Video skipped or failed download (must be 2m-90m long): {video_url}")
+        raise RuntimeError(f"Video skipped or failed download (must be 2m-120m long): {video_url}")
     return dest
 
 
@@ -147,7 +293,7 @@ def transcribe(video_path: Path) -> list[dict]:
     return result
 
 
-def pick_clip(transcript: list[dict], source_title: str) -> dict:
+def pick_clip(transcript: list[dict], source_title: str, creator_name: str) -> dict:
     client = genai.Client(
         api_key=os.environ["GEMINI_API_KEY"].strip(),
         http_options={"api_version": "v1beta"},
@@ -159,8 +305,10 @@ def pick_clip(transcript: list[dict], source_title: str) -> dict:
     prompt = f"""
 Pick ONE high-retention standalone segment (45 to 65 seconds) from this transcript for a YouTube Short.
 Start on a strong curiosity hook in the first 3 seconds and end on a complete, satisfying thought.
-Do NOT include any personal names or uploader credits in any field.
+Analyze what actually happens in this specific clip and generate 7 unique, high-reach hashtags tailored to the clip's exact topic, emotion, creator, and viral Shorts discovery.
+Do NOT include any uploader personal names in any field.
 
+Creator: {creator_name}
 Source title: {source_title}
 
 Return ONLY valid JSON matching this schema:
@@ -169,7 +317,8 @@ Return ONLY valid JSON matching this schema:
   "end": 62.5,
   "hook_banner": "4 TO 6 WORD CURIOSITY HEADLINE",
   "title": "Punchy High-CTR Short Title",
-  "description": "2-sentence engaging summary of the key insight."
+  "description": "2-sentence engaging summary of the key moment.",
+  "hashtags": ["#SpecificTopicTag", "#ActionOrEmotionTag", "#CreatorTag", "#NicheCommunityTag", "#ViralShorts", "#Trending", "#Shorts"]
 }}
 
 Transcript:
@@ -191,7 +340,7 @@ Transcript:
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     response_mime_type="application/json",
-                    temperature=0.35,
+                    temperature=0.45,
                 ),
             )
             break
@@ -209,6 +358,27 @@ Transcript:
         if text.startswith("json"):
             text = text[4:].strip()
     return json.loads(text)
+
+
+def normalize_hashtags(raw_tags: list[str] | None, creator: str) -> list[str]:
+    seen = set()
+    cleaned = []
+
+    def add_tag(val: str) -> None:
+        alnum = re.sub(r"[^a-zA-Z0-9]", "", val.lstrip("#"))
+        if not alnum:
+            return
+        key = alnum.lower()
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(f"#{alnum}")
+
+    for t in raw_tags or []:
+        add_tag(str(t))
+    if creator:
+        add_tag(creator)
+    add_tag("Shorts")
+    return cleaned[:9]
 
 
 def format_caption_line(words: list[str]) -> str:
@@ -363,22 +533,28 @@ def render_short(src_video: Path, ass_path: Path, out_mp4: Path, start: float, e
     subprocess.run(cmd, check=True)
 
 
-def build_description(summary: str, creator: str = "", source_url: str = "") -> str:
+def build_description(
+    summary: str,
+    creator: str = "",
+    source_url: str = "",
+    hashtags: list[str] | None = None,
+) -> str:
     credit_name = creator.strip() or "the original creator"
+    tag_line = " ".join(hashtags or ["#Shorts"])
     lines = [
         summary.strip(),
         "",
         f"Credits: Original video by {credit_name}",
     ]
     if source_url.strip():
-        lines.append(f"Watch full episode: {source_url.strip()}")
+        lines.append(f"Watch full video: {source_url.strip()}")
     lines.extend([
         "",
         f"Copyright Disclaimer: All rights and credit for the original footage belong to {credit_name}. "
         "This clip is shared under Fair Use (Section 107 of the Copyright Act 1976) for commentary, "
         "education, and transformational highlight purposes. No copyright infringement is intended.",
         "",
-        "#Shorts",
+        tag_line,
     ])
     return "\n".join(lines).strip()
 
@@ -389,6 +565,7 @@ def upload_to_youtube(
     description: str,
     creator: str = "",
     source_url: str = "",
+    hashtags: list[str] | None = None,
     privacy: str = "private",
 ) -> str:
     dot = "."
@@ -405,13 +582,21 @@ def upload_to_youtube(
     )
     youtube = build("youtube", "v3", credentials=creds)
 
+    clean_tags = normalize_hashtags(hashtags, creator)
     short_title = title if "#Shorts" in title else f"{title} #Shorts"
-    full_desc = build_description(description, creator=creator, source_url=source_url)
+    full_desc = build_description(
+        description, creator=creator, source_url=source_url, hashtags=clean_tags
+    )
+    api_tags = [t.lstrip("#") for t in clean_tags]
+    if creator and creator not in api_tags:
+        api_tags.append(creator)
+
     body = {
         "snippet": {
             "title": short_title[:100],
             "description": full_desc,
-            "categoryId": "22",
+            "tags": api_tags[:15],
+            "categoryId": "24",
         },
         "status": {
             "privacyStatus": privacy,
@@ -430,13 +615,18 @@ def upload_to_youtube(
 def main() -> None:
     raw_channels = os.environ.get("SOURCE_CHANNELS_JSON", "[]").strip()
     channels = json.loads(raw_channels)
-    processed = load_processed()
-    processed_set = set(processed)
+    state = load_state()
     privacy = os.environ.get("YT_PRIVACY_STATUS", "private").strip() or "private"
     cookies_path = prepare_cookies()
 
-    candidates = fetch_channel_candidates(channels, processed_set)
-    print(f"Found {len(candidates)} unprocessed channel videos")
+    target_channel, active_slot = resolve_target_channel(channels, state)
+    creator_name = target_channel.get("creator", "").strip()
+    print(f"Active Slot {active_slot} -> Creator: {creator_name}")
+
+    candidates, used_mode = build_creator_candidate_queue(target_channel, state, cookies_path)
+    if not candidates:
+        print(f"No unprocessed videos found for {creator_name}")
+        return
 
     for item in candidates:
         vid_id = item["id"]
@@ -445,14 +635,14 @@ def main() -> None:
                 item["source_url"], WORK_DIR / f"{vid_id}.mp4", cookies_path
             )
         except Exception as exc:
-            print(f"Skipping {vid_id}: {exc}")
+            print(f"Skipping {vid_id} ({item.get('tier')}): {exc}")
             continue
 
         transcript = transcribe(src_file)
         if not transcript:
             continue
 
-        clip = pick_clip(transcript, item.get("title", vid_id))
+        clip = pick_clip(transcript, item.get("title", vid_id), creator_name)
         start, end = float(clip["start"]), float(clip["end"])
         if end <= start:
             continue
@@ -466,14 +656,21 @@ def main() -> None:
             out_mp4,
             clip["title"],
             clip["description"],
-            creator=item.get("creator", ""),
+            creator=creator_name,
             source_url=item.get("source_url", ""),
+            hashtags=clip.get("hashtags", []),
             privacy=privacy,
         )
-        print(f"Uploaded Short ID: {yt_id} from YouTube source {vid_id} ({item.get('creator', '')})")
+        print(
+            f"Uploaded Short ID: {yt_id} | Slot {active_slot} ({creator_name}) | "
+            f"Source: {vid_id} [{item.get('tier')}]"
+        )
 
-        processed.append(vid_id)
-        save_processed(processed)
+        state["processed_ids"].append(vid_id)
+        state["last_slot"] = active_slot
+        if used_mode in ("recent_viral", "archive_viral"):
+            state["creator_tier_toggle"][target_channel["channel_id"].strip()] = used_mode
+        save_state(state)
         break
 
 
