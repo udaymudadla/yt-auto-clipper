@@ -2,6 +2,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
@@ -21,6 +22,8 @@ WORK_DIR = Path("work")
 COOKIES_FILE = WORK_DIR / "cookies.txt"
 
 FRESH_DAYS = 5
+MIN_DURATION_SEC = 120
+MAX_DURATION_SEC = 21600  # Allow up to 6-hour livestreams/VODs
 
 SCHEDULE_TO_SLOT = {
     "0 8 * * *": 1,     # 08:00 AM Berlin -> Asmongold TV
@@ -152,54 +155,57 @@ def fetch_rss_videos(channel_id: str, creator_name: str, processed_set: set[str]
 
 
 def fetch_archive_viral_videos(
-    channel_id: str, creator_name: str, processed_set: set[str], cookies_path: Path | None
+    channel_id: str, creator_name: str, processed_set: set[str]
 ) -> list[dict]:
     dot = "."
-    videos_tab = f"https://www{dot}youtube{dot}com/channel/{channel_id}/videos"
+    tabs = [
+        f"https://www{dot}youtube{dot}com/channel/{channel_id}/videos",
+        f"https://www{dot}youtube{dot}com/channel/{channel_id}/streams",
+    ]
     watch_base = f"https://www{dot}youtube{dot}com/watch?v="
 
+    # Scan channel tabs without cookies to protect session reputation
     ydl_opts = {
         "extract_flat": True,
-        "playlistend": 50,
+        "playlistend": 35,
         "quiet": True,
         "no_warnings": True,
     }
-    if cookies_path and cookies_path.exists():
-        ydl_opts["cookiefile"] = str(cookies_path)
 
+    seen_ids = set()
     archive = []
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(videos_tab, download=False)
-        entries = (info or {}).get("entries") or []
-        for entry in entries:
-            if not entry:
-                continue
-            vid_id = str(entry.get("id", "")).strip()
-            if not vid_id or vid_id in processed_set:
-                continue
-            duration = entry.get("duration")
-            if duration is not None and (duration < 120 or duration > 7200):
-                continue
-            archive.append({
-                "id": vid_id,
-                "title": (entry.get("title") or vid_id).strip(),
-                "creator": creator_name,
-                "source_url": watch_base + vid_id,
-                "views": int(entry.get("view_count") or 0),
-                "published_ts": 0.0,
-                "tier": "archive_viral",
-            })
-    except Exception as exc:
-        print(f"Archive metadata scan skipped for {creator_name}: {exc}")
+    for tab_url in tabs:
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(tab_url, download=False)
+            entries = (info or {}).get("entries") or []
+            for entry in entries:
+                if not entry:
+                    continue
+                vid_id = str(entry.get("id", "")).strip()
+                if not vid_id or vid_id in processed_set or vid_id in seen_ids:
+                    continue
+                duration = entry.get("duration")
+                if duration is not None and (duration < MIN_DURATION_SEC or duration > MAX_DURATION_SEC):
+                    continue
+                seen_ids.add(vid_id)
+                archive.append({
+                    "id": vid_id,
+                    "title": (entry.get("title") or vid_id).strip(),
+                    "creator": creator_name,
+                    "source_url": watch_base + vid_id,
+                    "views": int(entry.get("view_count") or 0),
+                    "published_ts": 0.0,
+                    "tier": "archive_viral",
+                })
+        except Exception as exc:
+            print(f"Tab scan skipped ({tab_url}): {exc}")
 
     archive.sort(key=lambda x: x["views"], reverse=True)
     return archive
 
 
-def build_creator_candidate_queue(
-    channel: dict, state: dict, cookies_path: Path | None
-) -> tuple[list[dict], str]:
+def build_creator_candidate_queue(channel: dict, state: dict) -> tuple[list[dict], str]:
     channel_id = channel["channel_id"].strip()
     creator_name = channel.get("creator", "").strip()
     processed_set = set(state.get("processed_ids", []))
@@ -218,7 +224,7 @@ def build_creator_candidate_queue(
 
     rss_ids = {x["id"] for x in rss_items}
     archive_viral = [
-        x for x in fetch_archive_viral_videos(channel_id, creator_name, processed_set, cookies_path)
+        x for x in fetch_archive_viral_videos(channel_id, creator_name, processed_set)
         if x["id"] not in rss_ids
     ]
 
@@ -246,24 +252,49 @@ def build_creator_candidate_queue(
 
 def download_youtube_video(video_url: str, dest: Path, cookies_path: Path | None) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    ydl_opts = {
-        "format": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best",
+    base_opts = {
+        "format": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best",
         "merge_output_format": "mp4",
         "outtmpl": str(dest),
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
-        "match_filter": yt_dlp.utils.match_filter_func("duration >= 120 & duration <= 7200"),
+        "sleep_requests": 2,
+        "match_filter": yt_dlp.utils.match_filter_func(
+            f"duration >= {MIN_DURATION_SEC} & duration <= {MAX_DURATION_SEC}"
+        ),
     }
+
+    attempts = []
     if cookies_path and cookies_path.exists():
-        ydl_opts["cookiefile"] = str(cookies_path)
+        cookie_opts = dict(base_opts)
+        cookie_opts["cookiefile"] = str(cookies_path)
+        attempts.append(("cookies", cookie_opts))
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.download([video_url])
+    pot_opts = dict(base_opts)
+    pot_opts["extractor_args"] = {"youtube": {"player_client": ["mweb", "tv"]}}
+    attempts.append(("po_token_fallback", pot_opts))
 
-    if not dest.exists():
-        raise RuntimeError(f"Video skipped or failed download (must be 2m-120m long): {video_url}")
-    return dest
+    last_exc = None
+    for mode, opts in attempts:
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([video_url])
+            if dest.exists():
+                return dest
+        except Exception as exc:
+            last_exc = exc
+            msg = str(exc).lower()
+            if "sign in to confirm" in msg or "not a bot" in msg:
+                print(f"[{mode}] Bot-check triggered for {video_url}, trying fallback...")
+                continue
+            raise
+
+    if last_exc:
+        raise last_exc
+    raise RuntimeError(
+        f"Filtered out or failed download (must be 2m-6h non-live VOD): {video_url}"
+    )
 
 
 def transcribe(video_path: Path) -> list[dict]:
@@ -623,11 +654,12 @@ def main() -> None:
     creator_name = target_channel.get("creator", "").strip()
     print(f"Active Slot {active_slot} -> Creator: {creator_name}")
 
-    candidates, used_mode = build_creator_candidate_queue(target_channel, state, cookies_path)
+    candidates, used_mode = build_creator_candidate_queue(target_channel, state)
     if not candidates:
         print(f"No unprocessed videos found for {creator_name}")
-        return
+        sys.exit(1)
 
+    uploaded = False
     for item in candidates:
         vid_id = item["id"]
         try:
@@ -635,7 +667,11 @@ def main() -> None:
                 item["source_url"], WORK_DIR / f"{vid_id}.mp4", cookies_path
             )
         except Exception as exc:
-            print(f"Skipping {vid_id} ({item.get('tier')}): {exc}")
+            err_msg = str(exc)
+            print(f"Skipping {vid_id} ({item.get('tier')}): {err_msg}")
+            if "sign in to confirm" in err_msg.lower() or "not a bot" in err_msg.lower():
+                print("ERROR: YT_COOKIES_TXT expired or rejected by YouTube. Refresh YT_COOKIES_TXT secret.")
+                break
             continue
 
         transcript = transcribe(src_file)
@@ -671,7 +707,12 @@ def main() -> None:
         if used_mode in ("recent_viral", "archive_viral"):
             state["creator_tier_toggle"][target_channel["channel_id"].strip()] = used_mode
         save_state(state)
+        uploaded = True
         break
+
+    if not uploaded:
+        print(f"ERROR: Could not upload any clip for {creator_name}.")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
