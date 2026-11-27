@@ -358,6 +358,7 @@ def download_youtube_video(video_url: str, dest: Path, cookies_path: Path | None
         )
     return dest
 
+
 def transcribe(
     video_path: Path, language: str = "en", need_word_timestamps: bool = True
 ) -> list[dict]:
@@ -435,7 +436,7 @@ Return ONLY valid JSON matching this schema:
 Transcript:
 {json.dumps(compact_transcript, ensure_ascii=False)}
 """
-attempts = [
+    attempts = [
         ("gemini-2.5-flash", 10),
         ("gemini-2.5-flash", 25),
         ("gemini-3.5-flash-lite", 10),
