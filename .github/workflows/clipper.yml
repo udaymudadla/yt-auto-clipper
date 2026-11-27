@@ -33,6 +33,8 @@ jobs:
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 10
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -60,7 +62,20 @@ jobs:
           pip install --upgrade pip
           pip install "yt-dlp[default]" bgutil-ytdlp-pot-provider==2.0.2 faster-whisper google-genai google-api-python-client google-auth-oauthlib requests
 
-      - name: Run clipper
+      - name: Self-heal syntax guard
+        run: |
+          if ! python -m py_compile clipper.py 2>/dev/null; then
+            echo "Syntax error detected in clipper.py — auto-reverting to last valid commit..."
+            for commit in $(git log -n 8 --pretty=format:%H -- clipper.py); do
+              git checkout "$commit" -- clipper.py
+              if python -m py_compile clipper.py 2>/dev/null; then
+                echo "Restored working clipper.py from $commit"
+                break
+              fi
+            done
+          fi
+
+      - name: Run clipper with self-healing retry
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
@@ -71,7 +86,22 @@ jobs:
           TRIGGER_SCHEDULE: ${{ github.event.schedule }}
           MANUAL_SLOT: ${{ github.event.inputs.slot }}
           YT_PRIVACY_STATUS: "public"
-        run: python clipper.py
+        run: |
+          set +e
+          python clipper.py
+          EXIT_CODE=$?
+          if [ $EXIT_CODE -ne 0 ]; then
+            if [ -f work/cookie_alert.txt ] && grep -qi "rejected" work/cookie_alert.txt; then
+              echo "Cookie authentication rejected — skipping retry until secret is refreshed."
+              exit $EXIT_CODE
+            fi
+            echo "First attempt failed (exit $EXIT_CODE). Cleaning temp media and retrying in 60s..."
+            rm -f work/*.mp4 work/*.ass
+            sleep 60
+            python clipper.py
+            EXIT_CODE=$?
+          fi
+          exit $EXIT_CODE
 
       - name: Alert if YouTube cookies are expiring or invalid
         if: always() && hashFiles('work/cookie_alert.txt') != ''
