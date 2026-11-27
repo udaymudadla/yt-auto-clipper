@@ -85,13 +85,7 @@ jobs:
             gh issue create \
               --title "Action Required: Refresh YT_COOKIES_TXT" \
               --label "cookie-alert" \
-              --body "$MSG
-
-          **How to refresh (takes 30 seconds):**
-          1. Open your dedicated throwaway Chrome profile and navigate to \`https://www.youtube.com/robots.txt\` in a single tab.
-          2. Open **Get cookies.txt LOCALLY** (Netscape format) and click **Copy**.
-          3. Close that Chrome window immediately without signing out.
-          4. Paste into **Settings → Secrets and variables → Actions → \`YT_COOKIES_TXT\`**, then close this issue."
+              --body "$MSG — Refresh YT_COOKIES_TXT in Settings -> Secrets and variables -> Actions using your dedicated Chrome profile on youtube.com/robots.txt, then close this issue."
           fi
 
       - name: Save processed state
