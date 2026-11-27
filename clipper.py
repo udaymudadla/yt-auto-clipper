@@ -394,6 +394,69 @@ def transcribe(
     return result
 
 
+def discover_flash_models(client: genai.Client) -> list[str]:
+    discovered = []
+    try:
+        for m in client.models.list():
+            name = (getattr(m, "name", "") or "").replace("models/", "")
+            methods = (
+                getattr(m, "supported_generation_methods", None)
+                or getattr(m, "supported_actions", None)
+                or []
+            )
+            low = name.lower()
+            if "flash" in low and all(x not in low for x in ("image", "audio", "tts", "thinking", "exp")):
+                if not methods or "generateContent" in methods:
+                    discovered.append(name)
+    except Exception as exc:
+        print(f"Live model discovery skipped: {exc}")
+
+    discovered.sort(reverse=True)
+    for fallback in ("gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.0-flash"):
+        if fallback not in discovered:
+            discovered.append(fallback)
+    return discovered[:5]
+
+
+def heuristic_fallback_clip(
+    transcript: list[dict], source_title: str, creator_name: str
+) -> dict:
+    total_end = transcript[-1]["end"]
+    if total_end <= 65.0:
+        start_t = transcript[0]["start"]
+        end_t = total_end
+    else:
+        best_score = -1.0
+        best_start = transcript[0]["start"]
+        best_end = min(total_end, best_start + 55.0)
+        for i, seg in enumerate(transcript):
+            w_start = seg["start"]
+            if w_start + 45.0 > total_end:
+                break
+            w_end = min(total_end, w_start + 55.0)
+            window_text = " ".join(
+                s["text"] for s in transcript[i:] if s["start"] < w_end
+            )
+            excitement = window_text.count("!") * 15 + window_text.count("?") * 10
+            score = len(window_text) + excitement
+            if score > best_score:
+                best_score = score
+                best_start = w_start
+                best_end = w_end
+        start_t, end_t = round(best_start, 2), round(best_end, 2)
+
+    clean_title = re.sub(r"\s+", " ", source_title).strip()[:75] or f"{creator_name} Best Moment"
+    creator_tag = "#" + re.sub(r"[^a-zA-Z0-9]", "", creator_name or "Creator")
+    return {
+        "start": start_t,
+        "end": end_t,
+        "hook_banner": "WAIT FOR THE ENDING",
+        "title": clean_title,
+        "description": f"Unmissable highlight moment from {creator_name}. Watch till the end for the best reaction.",
+        "hashtags": [creator_tag, "#Highlights", "#Gaming", "#ViralShorts", "#Trending", "#MustWatch", "#Shorts"],
+    }
+
+
 def pick_clip(
     transcript: list[dict], source_title: str, creator_name: str, language: str = "en"
 ) -> dict:
@@ -436,39 +499,39 @@ Return ONLY valid JSON matching this schema:
 Transcript:
 {json.dumps(compact_transcript, ensure_ascii=False)}
 """
-    attempts = [
-        ("gemini-2.5-flash", 10),
-        ("gemini-2.5-flash", 25),
-        ("gemini-3.5-flash-lite", 10),
-        ("gemini-3.5-flash-lite", 20),
-    ]
-    last_err = None
-    resp = None
-    for model_name, wait_sec in attempts:
-        try:
-            resp = client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.45,
-                ),
-            )
-            break
-        except genai_errors.APIError as exc:
-            last_err = exc
-            print(f"Gemini {model_name} unavailable ({exc.code}), retrying in {wait_sec}s...")
-            time.sleep(wait_sec)
+    models = discover_flash_models(client)
+    print(f"Active Gemini model rotation: {models}")
 
-    if resp is None:
-        raise RuntimeError(f"All Gemini attempts failed: {last_err}")
+    for model_name in models:
+        for wait_sec in (8, 18):
+            try:
+                resp = client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.45,
+                    ),
+                )
+                text = resp.text.strip()
+                if text.startswith("```"):
+                    text = text.strip("`")
+                    if text.startswith("json"):
+                        text = text[4:].strip()
+                parsed = json.loads(text)
+                if float(parsed.get("end", 0)) > float(parsed.get("start", 0)):
+                    return parsed
+            except genai_errors.APIError as exc:
+                print(f"Gemini {model_name} error ({exc.code}), switching/retrying in {wait_sec}s...")
+                if exc.code == 404:
+                    break
+                time.sleep(wait_sec)
+            except Exception as exc:
+                print(f"Gemini {model_name} parse/network warning: {exc}")
+                break
 
-    text = resp.text.strip()
-    if text.startswith("```"):
-        text = text.strip("`")
-        if text.startswith("json"):
-            text = text[4:].strip()
-    return json.loads(text)
+    print("All Gemini models temporarily unavailable — using self-healing transcript highlight selector.")
+    return heuristic_fallback_clip(transcript, source_title, creator_name)
 
 
 def normalize_hashtags(raw_tags: list[str] | None, creator: str) -> list[str]:
@@ -756,10 +819,59 @@ def main() -> None:
     uploaded = False
     for item in candidates:
         vid_id = item["id"]
+        src_file = WORK_DIR / f"{vid_id}.mp4"
+        ass_path = WORK_DIR / f"{vid_id}.ass"
+        out_mp4 = WORK_DIR / f"{vid_id}_short.mp4"
+
         try:
-            src_file = download_youtube_video(
-                item["source_url"], WORK_DIR / f"{vid_id}.mp4", cookies_path
+            src_file = download_youtube_video(item["source_url"], src_file, cookies_path)
+            transcript = transcribe(
+                src_file, language=lang_code, need_word_timestamps=include_captions
             )
+            if not transcript:
+                print(f"Skipping {vid_id}: empty transcript")
+                continue
+
+            clip = pick_clip(
+                transcript, item.get("title", vid_id), creator_name, language=lang_code
+            )
+            start, end = float(clip["start"]), float(clip["end"])
+            if end <= start:
+                print(f"Skipping {vid_id}: invalid clip timestamps")
+                continue
+
+            build_ass(
+                transcript,
+                start,
+                end,
+                clip.get("hook_banner", ""),
+                ass_path,
+                include_captions=include_captions,
+            )
+            render_short(src_file, ass_path, out_mp4, start, end)
+
+            yt_id = upload_to_youtube(
+                out_mp4,
+                clip["title"],
+                clip["description"],
+                creator=creator_name,
+                source_url=item.get("source_url", ""),
+                hashtags=clip.get("hashtags", []),
+                default_audio_lang=lang_code,
+                privacy=privacy,
+            )
+            print(
+                f"Uploaded Short ID: {yt_id} | Slot {active_slot} ({creator_name}) | "
+                f"Source: {vid_id} [{item.get('tier')}]"
+            )
+
+            state["processed_ids"].append(vid_id)
+            state["last_slot"] = active_slot
+            if used_mode in ("recent_viral", "archive_viral"):
+                state["creator_tier_toggle"][target_channel["channel_id"].strip()] = used_mode
+            save_state(state)
+            uploaded = True
+            break
         except Exception as exc:
             err_msg = str(exc)
             print(f"Skipping {vid_id} ({item.get('tier')}): {err_msg}")
@@ -767,54 +879,13 @@ def main() -> None:
                 print("ERROR: YT_COOKIES_TXT expired or rejected by YouTube. Refresh YT_COOKIES_TXT secret.")
                 break
             continue
-
-        transcript = transcribe(
-            src_file, language=lang_code, need_word_timestamps=include_captions
-        )
-        if not transcript:
-            continue
-
-        clip = pick_clip(
-            transcript, item.get("title", vid_id), creator_name, language=lang_code
-        )
-        start, end = float(clip["start"]), float(clip["end"])
-        if end <= start:
-            continue
-
-        ass_path = WORK_DIR / f"{vid_id}.ass"
-        out_mp4 = WORK_DIR / f"{vid_id}_short.mp4"
-        build_ass(
-            transcript,
-            start,
-            end,
-            clip.get("hook_banner", ""),
-            ass_path,
-            include_captions=include_captions,
-        )
-        render_short(src_file, ass_path, out_mp4, start, end)
-
-        yt_id = upload_to_youtube(
-            out_mp4,
-            clip["title"],
-            clip["description"],
-            creator=creator_name,
-            source_url=item.get("source_url", ""),
-            hashtags=clip.get("hashtags", []),
-            default_audio_lang=lang_code,
-            privacy=privacy,
-        )
-        print(
-            f"Uploaded Short ID: {yt_id} | Slot {active_slot} ({creator_name}) | "
-            f"Source: {vid_id} [{item.get('tier')}]"
-        )
-
-        state["processed_ids"].append(vid_id)
-        state["last_slot"] = active_slot
-        if used_mode in ("recent_viral", "archive_viral"):
-            state["creator_tier_toggle"][target_channel["channel_id"].strip()] = used_mode
-        save_state(state)
-        uploaded = True
-        break
+        finally:
+            for tmp in (src_file, ass_path, out_mp4):
+                if tmp.exists():
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
 
     if not uploaded:
         print(f"ERROR: Could not upload any clip for {creator_name}.")
