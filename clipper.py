@@ -39,11 +39,11 @@ HINDI_NO_CAPTION_IDS = {
 }
 
 SCHEDULE_TO_SLOT = {
-    "0 8 * * *": 1,     # 08:00 AM Berlin -> Asmongold TV
-    "30 13 * * *": 2,   # 01:30 PM Berlin -> PAYAL GAMING
-    "30 16 * * *": 3,   # 04:30 PM Berlin -> Samay Raina
-    "0 20 * * *": 4,    # 08:00 PM Berlin -> MrBeast
-    "30 23 * * *": 5,   # 11:30 PM Berlin -> IShowSpeed
+    "7 7 * * *": 1,     # 08:07 AM CET -> Asmongold TV
+    "37 12 * * *": 2,   # 01:37 PM CET -> PAYAL GAMING
+    "37 15 * * *": 3,   # 04:37 PM CET -> Samay Raina
+    "7 19 * * *": 4,    # 08:07 PM CET -> MrBeast
+    "37 22 * * *": 5,   # 11:37 PM CET -> IShowSpeed
 }
 
 STOPWORDS = {
@@ -435,12 +435,11 @@ Return ONLY valid JSON matching this schema:
 Transcript:
 {json.dumps(compact_transcript, ensure_ascii=False)}
 """
-    attempts = [
+attempts = [
         ("gemini-2.5-flash", 10),
         ("gemini-2.5-flash", 25),
-        ("gemini-2.5-flash", 45),
-        ("gemini-2.5-flash-lite", 10),
-        ("gemini-2.5-flash-lite", 20),
+        ("gemini-3.5-flash-lite", 10),
+        ("gemini-3.5-flash-lite", 20),
     ]
     last_err = None
     resp = None
