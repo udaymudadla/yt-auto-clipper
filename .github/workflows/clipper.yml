@@ -2,21 +2,16 @@ name: Autonomous YouTube Short Clipper
 
 on:
   schedule:
-    # Slot 1: 08:00 AM Germany Time -> Asmongold TV
-    - cron: "0 8 * * *"
-      timezone: "Europe/Berlin"
-    # Slot 2: 01:30 PM Germany Time -> PAYAL GAMING
-    - cron: "30 13 * * *"
-      timezone: "Europe/Berlin"
-    # Slot 3: 04:30 PM Germany Time -> Samay Raina
-    - cron: "30 16 * * *"
-      timezone: "Europe/Berlin"
-    # Slot 4: 08:00 PM Germany Time -> MrBeast
-    - cron: "0 20 * * *"
-      timezone: "Europe/Berlin"
-    # Slot 5: 11:30 PM Germany Time -> IShowSpeed
-    - cron: "30 23 * * *"
-      timezone: "Europe/Berlin"
+    # Slot 1: 08:07 AM CET (07:07 UTC) -> Asmongold TV
+    - cron: "7 7 * * *"
+    # Slot 2: 01:37 PM CET (12:37 UTC) -> PAYAL GAMING
+    - cron: "37 12 * * *"
+    # Slot 3: 04:37 PM CET (15:37 UTC) -> Samay Raina
+    - cron: "37 15 * * *"
+    # Slot 4: 08:07 PM CET (19:07 UTC) -> MrBeast
+    - cron: "7 19 * * *"
+    # Slot 5: 11:37 PM CET (22:37 UTC) -> IShowSpeed
+    - cron: "37 22 * * *"
   workflow_dispatch:
     inputs:
       slot:
