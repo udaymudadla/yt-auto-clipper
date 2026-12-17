@@ -7,6 +7,8 @@ import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
+
 import requests
 import yt_dlp
 from faster_whisper import WhisperModel
@@ -21,6 +23,9 @@ STATE_FILE = Path("processed.json")
 WORK_DIR = Path("work")
 COOKIES_FILE = WORK_DIR / "cookies.txt"
 COOKIE_ALERT_FILE = WORK_DIR / "cookie_alert.txt"
+AUTH_ALERT_FILE = WORK_DIR / "auth_alert.txt"
+
+BERLIN_TZ = ZoneInfo("Europe/Berlin")
 
 COOKIE_WARN_DAYS = 3
 CRITICAL_AUTH_COOKIES = {
@@ -38,12 +43,42 @@ HINDI_NO_CAPTION_IDS = {
     "UCAov2BBv1ZJav0c_yHEciAw",  # Samay Raina
 }
 
+# Multi-part storytelling (Part 1 / Part 2 / Part 3 staggered 1h apart on same day)
+STORYTELLING_MULTI_PART_HANDLES = {
+    "UCAov2BBv1ZJav0c_yHEciAw",  # Samay Raina
+    "samay raina",
+    "@advntrnest",
+    "advntrnest",
+}
+
+# Cron triggers run ~2h ahead of exact Berlin publishAt targets so GitHub drift never delays uploads
 SCHEDULE_TO_SLOT = {
-    "7 7 * * *": 1,     # 08:07 AM CET -> Asmongold TV
-    "37 12 * * *": 2,   # 01:37 PM CET -> PAYAL GAMING
-    "37 15 * * *": 3,   # 04:37 PM CET -> Samay Raina
-    "7 19 * * *": 4,    # 08:07 PM CET -> MrBeast
-    "37 22 * * *": 5,   # 11:37 PM CET -> IShowSpeed
+    "0 5 * * *": 1,    # 06:00 CET run -> publishAt 08:00 CET (Asmongold TV)
+    "0 8 * * *": 2,    # 09:00 CET run -> publishAt 11:00 CET (PAYAL GAMING)
+    "0 11 * * *": 3,   # 12:00 CET run -> publishAt 14:00 CET (Samay Raina)
+    "0 14 * * *": 4,   # 15:00 CET run -> publishAt 17:00 CET (MrBeast)
+    "0 17 * * *": 5,   # 18:00 CET run -> publishAt 20:00 CET (@AdvntrNest)
+    "0 19 * * *": 6,   # 20:00 CET run -> publishAt 22:00 CET (IShowSpeed)
+}
+
+# Exact Berlin publish times (hour, minute) for each slot
+SLOT_PUBLISH_TIME_BERLIN = {
+    1: (8, 0),    # Asmongold TV
+    2: (11, 0),   # PAYAL GAMING
+    3: (14, 0),   # Samay Raina (Parts: 14:00, 15:00, 16:00)
+    4: (17, 0),   # MrBeast
+    5: (20, 0),   # @AdvntrNest (Parts: 20:00, 21:00, 22:00)
+    6: (22, 0),   # IShowSpeed
+}
+
+# Fallback Slot 6/5 entry for @AdvntrNest if not yet added to SOURCE_CHANNELS_JSON
+DEFAULT_ADVNTRNEST_ENTRY = {
+    "slot": 5,
+    "creator": "AdvntrNest",
+    "handle": "@AdvntrNest",
+    "channel_id": "",
+    "language": "en",
+    "captions": True,
 }
 
 STOPWORDS = {
@@ -68,6 +103,54 @@ def load_state() -> dict:
 
 def save_state(state: dict) -> None:
     STATE_FILE.write_text(json.dumps(state, indent=2), encoding="utf-8")
+
+
+def get_target_clip_duration() -> tuple[int, int]:
+    """Alternate between 30-45s on even days and 45-60s on odd days (Berlin date)."""
+    day = datetime.now(BERLIN_TZ).day
+    if day % 2 == 0:
+        return (30, 45)
+    return (45, 60)
+
+
+def is_multipart_creator(channel: dict) -> bool:
+    cid = str(channel.get("channel_id", "")).strip()
+    name = str(channel.get("creator", "")).strip().lower()
+    handle = str(channel.get("handle", "")).strip().lower()
+    return (
+        cid in STORYTELLING_MULTI_PART_HANDLES
+        or name in STORYTELLING_MULTI_PART_HANDLES
+        or handle in STORYTELLING_MULTI_PART_HANDLES
+    )
+
+
+def compute_publish_at_utc(slot: int, part_offset_hours: int = 0) -> str | None:
+    """Return RFC 3339 UTC timestamp for the exact Berlin publishAt time + part offset."""
+    if slot not in SLOT_PUBLISH_TIME_BERLIN:
+        return None
+    hour, minute = SLOT_PUBLISH_TIME_BERLIN[slot]
+    now_berlin = datetime.now(BERLIN_TZ)
+    target_berlin = now_berlin.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    # If manually triggered after today's slot time already passed, schedule slightly ahead
+    if target_berlin <= now_berlin + timedelta(minutes=2):
+        target_berlin = now_berlin + timedelta(minutes=5)
+    target_berlin += timedelta(hours=part_offset_hours)
+    return target_berlin.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def resolve_channel_id_from_handle(handle: str) -> str:
+    """Resolve a YouTube @handle to its UC... channel ID via yt-dlp."""
+    clean = handle if handle.startswith("@") else f"@{handle}"
+    url = f"https://www.youtube.com/{clean}"
+    try:
+        with yt_dlp.YoutubeDL({"extract_flat": True, "playlistend": 1, "quiet": True}) as ydl:
+            info = ydl.extract_info(url, download=False)
+        cid = str((info or {}).get("channel_id") or "").strip()
+        if cid.startswith("UC"):
+            return cid
+    except Exception as exc:
+        print(f"Handle resolution warning for {clean}: {exc}")
+    return ""
 
 
 def get_creator_settings(channel: dict) -> tuple[str, bool]:
@@ -95,6 +178,11 @@ def ensure_caption_font() -> str:
 def write_cookie_alert(message: str) -> None:
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     COOKIE_ALERT_FILE.write_text(message.strip() + "\n", encoding="utf-8")
+
+
+def write_auth_alert(message: str) -> None:
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    AUTH_ALERT_FILE.write_text(message.strip() + "\n", encoding="utf-8")
 
 
 def check_cookie_expiry(cookies_path: Path) -> None:
@@ -146,6 +234,34 @@ def prepare_cookies() -> Path | None:
     COOKIES_FILE.write_text(raw_cookies + "\n", encoding="utf-8")
     check_cookie_expiry(COOKIES_FILE)
     return COOKIES_FILE
+
+
+def ensure_six_channels(channels: list[dict]) -> list[dict]:
+    """Ensure @AdvntrNest is present in Slot 5 (and IShowSpeed in Slot 6) even before updating the secret."""
+    has_advntr = any(
+        "advntrnest" in str(c.get("creator", "")).lower()
+        or "advntrnest" in str(c.get("handle", "")).lower()
+        for c in channels
+    )
+    if has_advntr:
+        return channels
+
+    updated = []
+    for idx, ch in enumerate(channels, start=1):
+        copy_ch = dict(ch)
+        if idx <= 4:
+            copy_ch["slot"] = idx
+            updated.append(copy_ch)
+        else:
+            # Shift original Slot 5 (IShowSpeed) to Slot 6 so @AdvntrNest gets Slot 5 (20:00 CET)
+            copy_ch["slot"] = 6
+            updated.append(copy_ch)
+
+    adv_entry = dict(DEFAULT_ADVNTRNEST_ENTRY)
+    adv_entry["slot"] = 5
+    updated.append(adv_entry)
+    updated.sort(key=lambda x: int(x.get("slot", 99)))
+    return updated
 
 
 def resolve_target_channel(channels: list[dict], state: dict) -> tuple[dict, int]:
@@ -419,21 +535,21 @@ def discover_flash_models(client: genai.Client) -> list[str]:
 
 
 def heuristic_fallback_clip(
-    transcript: list[dict], source_title: str, creator_name: str
-) -> dict:
+    transcript: list[dict], source_title: str, creator_name: str, min_sec: int, max_sec: int
+) -> list[dict]:
     total_end = transcript[-1]["end"]
-    if total_end <= 65.0:
+    if total_end <= max_sec:
         start_t = transcript[0]["start"]
         end_t = total_end
     else:
         best_score = -1.0
         best_start = transcript[0]["start"]
-        best_end = min(total_end, best_start + 55.0)
+        best_end = min(total_end, best_start + max_sec)
         for i, seg in enumerate(transcript):
             w_start = seg["start"]
-            if w_start + 45.0 > total_end:
+            if w_start + min_sec > total_end:
                 break
-            w_end = min(total_end, w_start + 55.0)
+            w_end = min(total_end, w_start + max_sec)
             window_text = " ".join(
                 s["text"] for s in transcript[i:] if s["start"] < w_end
             )
@@ -447,19 +563,25 @@ def heuristic_fallback_clip(
 
     clean_title = re.sub(r"\s+", " ", source_title).strip()[:75] or f"{creator_name} Best Moment"
     creator_tag = "#" + re.sub(r"[^a-zA-Z0-9]", "", creator_name or "Creator")
-    return {
+    return [{
         "start": start_t,
         "end": end_t,
         "hook_banner": "WAIT FOR THE ENDING",
         "title": clean_title,
         "description": f"Unmissable highlight moment from {creator_name}. Watch till the end for the best reaction.",
-        "hashtags": [creator_tag, "#Highlights", "#Gaming", "#ViralShorts", "#Trending", "#MustWatch", "#Shorts"],
-    }
+        "hashtags": [creator_tag, "#Highlights", "#ViralShorts", "#Trending", "#MustWatch", "#Shorts"],
+    }]
 
 
-def pick_clip(
-    transcript: list[dict], source_title: str, creator_name: str, language: str = "en"
-) -> dict:
+def pick_clips(
+    transcript: list[dict],
+    source_title: str,
+    creator_name: str,
+    language: str = "en",
+    min_sec: int = 35,
+    max_sec: int = 55,
+    allow_multipart: bool = False,
+) -> list[dict]:
     client = genai.Client(
         api_key=os.environ["GEMINI_API_KEY"].strip(),
         http_options={"api_version": "v1beta"},
@@ -477,10 +599,21 @@ def pick_clip(
             "Write hook_banner, title, and description in punchy, natural English/Hinglish for high CTR.\n"
         )
 
+    multipart_rule = ""
+    if allow_multipart:
+        multipart_rule = (
+            "MULTI-PART STORYTELLING OPTION: If this transcript contains a compelling continuous story "
+            f"that genuinely needs 2 or 3 consecutive parts of {min_sec}-{max_sec}s each to finish properly, "
+            'return up to 3 objects in the "clips" array and label titles with "(Part 1)", "(Part 2)", "(Part 3)". '
+            "Otherwise, return just 1 standalone clip in the array.\n"
+        )
+    else:
+        multipart_rule = 'Return EXACTLY 1 standalone clip in the "clips" array.\n'
+
     prompt = f"""
-Pick ONE high-retention standalone segment (45 to 65 seconds) from this transcript for a YouTube Short.
+Pick the best high-retention segment ({min_sec} to {max_sec} seconds each) from this transcript for YouTube Shorts.
 Start on a strong curiosity hook in the first 3 seconds and end on a complete, satisfying thought.
-{lang_rule}Analyze what actually happens in this specific clip and generate 7 unique, high-reach hashtags tailored to the clip's exact topic, emotion, creator, and viral Shorts discovery.
+{lang_rule}{multipart_rule}Analyze what actually happens in each clip and generate 7 unique, high-reach hashtags tailored to the clip's exact topic, emotion, creator, and viral Shorts discovery.
 Do NOT include any uploader personal names in any field.
 
 Creator: {creator_name}
@@ -488,50 +621,57 @@ Source title: {source_title}
 
 Return ONLY valid JSON matching this schema:
 {{
-  "start": 10.0,
-  "end": 62.5,
-  "hook_banner": "4 TO 6 WORD CURIOSITY HEADLINE",
-  "title": "Punchy High-CTR Short Title",
-  "description": "2-sentence engaging summary of the key moment.",
-  "hashtags": ["#SpecificTopicTag", "#ActionOrEmotionTag", "#CreatorTag", "#NicheCommunityTag", "#ViralShorts", "#Trending", "#Shorts"]
+  "clips": [
+    {{
+      "start": 10.0,
+      "end": 52.5,
+      "hook_banner": "4 TO 6 WORD CURIOSITY HEADLINE",
+      "title": "Punchy High-CTR Short Title",
+      "description": "2-sentence engaging summary of the key moment.",
+      "hashtags": ["#SpecificTopicTag", "#ActionOrEmotionTag", "#CreatorTag", "#NicheCommunityTag", "#ViralShorts", "#Trending", "#Shorts"]
+    }}
+  ]
 }}
 
 Transcript:
 {json.dumps(compact_transcript, ensure_ascii=False)}
 """
     models = discover_flash_models(client)
-    print(f"Active Gemini model rotation: {models}")
+    print(f"Active Gemini model rotation: {models} | Target duration: {min_sec}-{max_sec}s | Multi-part: {allow_multipart}")
 
     for model_name in models:
-        for wait_sec in (8, 18):
-            try:
-                resp = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        response_mime_type="application/json",
-                        temperature=0.45,
-                    ),
-                )
-                text = resp.text.strip()
-                if text.startswith("```"):
-                    text = text.strip("`")
-                    if text.startswith("json"):
-                        text = text[4:].strip()
-                parsed = json.loads(text)
-                if float(parsed.get("end", 0)) > float(parsed.get("start", 0)):
-                    return parsed
-            except genai_errors.APIError as exc:
-                print(f"Gemini {model_name} error ({exc.code}), switching/retrying in {wait_sec}s...")
-                if exc.code == 404:
-                    break
-                time.sleep(wait_sec)
-            except Exception as exc:
-                print(f"Gemini {model_name} parse/network warning: {exc}")
-                break
+        try:
+            resp = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    temperature=0.45,
+                ),
+            )
+            text = resp.text.strip()
+            if text.startswith("```"):
+                text = text.strip("`")
+                if text.startswith("json"):
+                    text = text[4:].strip()
+            parsed = json.loads(text)
+            clips = parsed.get("clips") if isinstance(parsed, dict) else None
+            if not clips and isinstance(parsed, dict) and "start" in parsed and "end" in parsed:
+                clips = [parsed]
+            valid = [c for c in (clips or []) if float(c.get("end", 0)) > float(c.get("start", 0))]
+            if valid:
+                return valid[:3] if allow_multipart else valid[:1]
+        except genai_errors.APIError as exc:
+            print(f"Gemini {model_name} error ({exc.code}), moving to next model...")
+            if exc.code in (404, 429):
+                continue
+            time.sleep(5)
+        except Exception as exc:
+            print(f"Gemini {model_name} parse/network warning: {exc}")
+            continue
 
     print("All Gemini models temporarily unavailable — using self-healing transcript highlight selector.")
-    return heuristic_fallback_clip(transcript, source_title, creator_name)
+    return heuristic_fallback_clip(transcript, source_title, creator_name, min_sec, max_sec)
 
 
 def normalize_hashtags(raw_tags: list[str] | None, creator: str) -> list[str]:
@@ -607,6 +747,7 @@ def build_ass(
 
     clip_len = max(0.1, end - start)
     font_name = ensure_caption_font()
+    # BorderStyle=1 on BOTH styles -> crisp extra-bold outline + drop shadow with NO black background box
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
@@ -616,8 +757,8 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{font_name},64,&H00FFFFFF,&H000000FF,&H000A0A0A,&H90000000,-1,0,0,0,100,100,0.5,0,1,4.5,2.5,2,70,70,470,1
-Style: HookBanner,{font_name},52,&H0018D8FF,&H000000FF,&H00000000,&HCC101010,-1,0,0,0,100,100,1.0,0,3,18,0,8,80,80,370,1
+Style: Default,{font_name},70,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0.5,0,1,5.5,2.5,2,70,70,420,1
+Style: HookBanner,{font_name},56,&H0018D8FF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,1.0,0,1,5.0,2.5,8,80,80,260,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -659,238 +800,4 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         chunks = []
         buf = []
         for item in word_items:
-            if item["end"] <= item["start"]:
-                continue
-            buf.append(item)
-            joined = " ".join(x["word"] for x in buf)
-            ends_phrase = item["word"][-1] in ".?!,;:"
-            if len(buf) >= 3 or len(joined) >= 18 or ends_phrase:
-                chunks.append({
-                    "start": buf[0]["start"],
-                    "end": buf[-1]["end"],
-                    "words": [x["word"] for x in buf],
-                })
-                buf = []
-        if buf:
-            chunks.append({
-                "start": buf[0]["start"],
-                "end": buf[-1]["end"],
-                "words": [x["word"] for x in buf],
-            })
-
-        for idx, ch in enumerate(chunks):
-            c_start = ch["start"]
-            next_start = chunks[idx + 1]["start"] if idx + 1 < len(chunks) else clip_len
-            c_end = min(next_start, max(ch["end"], c_start + 0.18))
-            if c_end <= c_start:
-                continue
-            styled_line = format_caption_line(ch["words"])
-            if styled_line:
-                events.append(f"Dialogue: 0,{fmt(c_start)},{fmt(c_end)},Default,,0,0,0,,{styled_line}")
-
-    ass_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
-
-
-def render_short(src_video: Path, ass_path: Path, out_mp4: Path, start: float, end: float) -> None:
-    duration = round(end - start, 2)
-    vf = (
-        f"[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=22:6[bg];"
-        f"[0:v]scale=1188:-2:force_original_aspect_ratio=decrease,"
-        f"crop='if(lt(mod(t\\,10)\\,5)\\,iw\\,round(iw/1.10/2)*2)':'if(lt(mod(t\\,10)\\,5)\\,ih\\,round(ih/1.10/2)*2)',"
-        f"scale=1080:-2[fg];"
-        f"[bg][fg]overlay=(W-w)/2:(H-h)/2,"
-        f"ass='{ass_path.as_posix()}'[v]"
-    )
-    cmd = [
-        "ffmpeg", "-y",
-        "-ss", str(start),
-        "-t", str(duration),
-        "-i", str(src_video),
-        "-filter_complex", vf,
-        "-map", "[v]", "-map", "0:a?",
-        "-c:v", "libx264", "-preset", "fast", "-crf", "22",
-        "-c:a", "aac", "-b:a", "128k",
-        str(out_mp4),
-    ]
-    subprocess.run(cmd, check=True)
-
-
-def build_description(
-    summary: str,
-    creator: str = "",
-    source_url: str = "",
-    hashtags: list[str] | None = None,
-) -> str:
-    credit_name = creator.strip() or "the original creator"
-    tag_line = " ".join(hashtags or ["#Shorts"])
-    lines = [
-        summary.strip(),
-        "",
-        f"Credits: Original video by {credit_name}",
-    ]
-    if source_url.strip():
-        lines.append(f"Watch full video: {source_url.strip()}")
-    lines.extend([
-        "",
-        f"Copyright Disclaimer: All rights and credit for the original footage belong to {credit_name}. "
-        "This clip is shared under Fair Use (Section 107 of the Copyright Act 1976) for commentary, "
-        "education, and transformational highlight purposes. No copyright infringement is intended.",
-        "",
-        tag_line,
-    ])
-    return "\n".join(lines).strip()
-
-
-def upload_to_youtube(
-    mp4_path: Path,
-    title: str,
-    description: str,
-    creator: str = "",
-    source_url: str = "",
-    hashtags: list[str] | None = None,
-    default_audio_lang: str = "en",
-    privacy: str = "private",
-) -> str:
-    dot = "."
-    token_endpoint = "https://oauth2" + dot + "googleapis" + dot + "com/token"
-    upload_scope = "https://www" + dot + "googleapis" + dot + "com/auth/youtube" + dot + "upload"
-
-    creds = Credentials(
-        token=None,
-        refresh_token=os.environ["YT_REFRESH_TOKEN"].strip(),
-        token_uri=token_endpoint,
-        client_id=os.environ["YT_CLIENT_ID"].strip(),
-        client_secret=os.environ["YT_CLIENT_SECRET"].strip(),
-        scopes=[upload_scope],
-    )
-    youtube = build("youtube", "v3", credentials=creds)
-
-    clean_tags = normalize_hashtags(hashtags, creator)
-    short_title = title if "#Shorts" in title else f"{title} #Shorts"
-    full_desc = build_description(
-        description, creator=creator, source_url=source_url, hashtags=clean_tags
-    )
-    api_tags = [t.lstrip("#") for t in clean_tags]
-    if creator and creator not in api_tags:
-        api_tags.append(creator)
-
-    body = {
-        "snippet": {
-            "title": short_title[:100],
-            "description": full_desc,
-            "tags": api_tags[:15],
-            "categoryId": "24",
-            "defaultAudioLanguage": default_audio_lang,
-        },
-        "status": {
-            "privacyStatus": privacy,
-            "selfDeclaredMadeForKids": False,
-        },
-    }
-
-    media = MediaFileUpload(str(mp4_path), mimetype="video/mp4", resumable=True)
-    request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
-    response = None
-    while response is None:
-        _, response = request.next_chunk()
-    return response["id"]
-
-
-def main() -> None:
-    raw_channels = os.environ.get("SOURCE_CHANNELS_JSON", "[]").strip()
-    channels = json.loads(raw_channels)
-    state = load_state()
-    privacy = os.environ.get("YT_PRIVACY_STATUS", "private").strip() or "private"
-    cookies_path = prepare_cookies()
-
-    target_channel, active_slot = resolve_target_channel(channels, state)
-    creator_name = target_channel.get("creator", "").strip()
-    lang_code, include_captions = get_creator_settings(target_channel)
-    print(
-        f"Active Slot {active_slot} -> Creator: {creator_name} | "
-        f"Lang: {lang_code} | Burned-in captions: {include_captions}"
-    )
-
-    candidates, used_mode = build_creator_candidate_queue(target_channel, state)
-    if not candidates:
-        print(f"No unprocessed videos found for {creator_name}")
-        sys.exit(1)
-
-    uploaded = False
-    for item in candidates:
-        vid_id = item["id"]
-        src_file = WORK_DIR / f"{vid_id}.mp4"
-        ass_path = WORK_DIR / f"{vid_id}.ass"
-        out_mp4 = WORK_DIR / f"{vid_id}_short.mp4"
-
-        try:
-            src_file = download_youtube_video(item["source_url"], src_file, cookies_path)
-            transcript = transcribe(
-                src_file, language=lang_code, need_word_timestamps=include_captions
-            )
-            if not transcript:
-                print(f"Skipping {vid_id}: empty transcript")
-                continue
-
-            clip = pick_clip(
-                transcript, item.get("title", vid_id), creator_name, language=lang_code
-            )
-            start, end = float(clip["start"]), float(clip["end"])
-            if end <= start:
-                print(f"Skipping {vid_id}: invalid clip timestamps")
-                continue
-
-            build_ass(
-                transcript,
-                start,
-                end,
-                clip.get("hook_banner", ""),
-                ass_path,
-                include_captions=include_captions,
-            )
-            render_short(src_file, ass_path, out_mp4, start, end)
-
-            yt_id = upload_to_youtube(
-                out_mp4,
-                clip["title"],
-                clip["description"],
-                creator=creator_name,
-                source_url=item.get("source_url", ""),
-                hashtags=clip.get("hashtags", []),
-                default_audio_lang=lang_code,
-                privacy=privacy,
-            )
-            print(
-                f"Uploaded Short ID: {yt_id} | Slot {active_slot} ({creator_name}) | "
-                f"Source: {vid_id} [{item.get('tier')}]"
-            )
-
-            state["processed_ids"].append(vid_id)
-            state["last_slot"] = active_slot
-            if used_mode in ("recent_viral", "archive_viral"):
-                state["creator_tier_toggle"][target_channel["channel_id"].strip()] = used_mode
-            save_state(state)
-            uploaded = True
-            break
-        except Exception as exc:
-            err_msg = str(exc)
-            print(f"Skipping {vid_id} ({item.get('tier')}): {err_msg}")
-            if "sign in to confirm" in err_msg.lower() or "not a bot" in err_msg.lower():
-                print("ERROR: YT_COOKIES_TXT expired or rejected by YouTube. Refresh YT_COOKIES_TXT secret.")
-                break
-            continue
-        finally:
-            for tmp in (src_file, ass_path, out_mp4):
-                if tmp.exists():
-                    try:
-                        tmp.unlink()
-                    except OSError:
-                        pass
-
-    if not uploaded:
-        print(f"ERROR: Could not upload any clip for {creator_name}.")
-        sys.exit(1)
-
-
-if __name__ == "__main__":
-    main()
+            if item
