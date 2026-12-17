@@ -35,7 +35,7 @@ CRITICAL_AUTH_COOKIES = {
 
 FRESH_DAYS = 5
 MIN_DURATION_SEC = 120
-MAX_DURATION_SEC = 21600  # Allow up to 6-hour livestreams/VODs
+MAX_DURATION_SEC = 2700  # 45 minutes max (prevents huge 3+ GB VOD downloads)
 
 # Creators that speak Hindi/Hinglish and should post without bottom captions
 HINDI_NO_CAPTION_IDS = {
@@ -71,7 +71,7 @@ SLOT_PUBLISH_TIME_BERLIN = {
     6: (22, 0),   # IShowSpeed
 }
 
-# Fallback Slot 6/5 entry for @AdvntrNest if not yet added to SOURCE_CHANNELS_JSON
+# Fallback Slot 5 entry for @AdvntrNest if not yet added to SOURCE_CHANNELS_JSON
 DEFAULT_ADVNTRNEST_ENTRY = {
     "slot": 5,
     "creator": "AdvntrNest",
@@ -131,7 +131,6 @@ def compute_publish_at_utc(slot: int, part_offset_hours: int = 0) -> str | None:
     hour, minute = SLOT_PUBLISH_TIME_BERLIN[slot]
     now_berlin = datetime.now(BERLIN_TZ)
     target_berlin = now_berlin.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    # If manually triggered after today's slot time already passed, schedule slightly ahead
     if target_berlin <= now_berlin + timedelta(minutes=2):
         target_berlin = now_berlin + timedelta(minutes=5)
     target_berlin += timedelta(hours=part_offset_hours)
@@ -253,7 +252,6 @@ def ensure_six_channels(channels: list[dict]) -> list[dict]:
             copy_ch["slot"] = idx
             updated.append(copy_ch)
         else:
-            # Shift original Slot 5 (IShowSpeed) to Slot 6 so @AdvntrNest gets Slot 5 (20:00 CET)
             copy_ch["slot"] = 6
             updated.append(copy_ch)
 
@@ -446,6 +444,7 @@ def download_youtube_video(video_url: str, dest: Path, cookies_path: Path | None
         "quiet": True,
         "no_warnings": True,
         "sleep_requests": 2,
+        "max_filesize": 400 * 1024 * 1024,  # Skip anything larger than 400 MB
         "match_filter": yt_dlp.utils.match_filter_func(
             f"!is_live & duration >= {MIN_DURATION_SEC} & duration <= {MAX_DURATION_SEC}"
         ),
@@ -470,7 +469,7 @@ def download_youtube_video(video_url: str, dest: Path, cookies_path: Path | None
 
     if not dest.exists():
         raise RuntimeError(
-            f"Filtered out (live stream or outside 2m-6h duration): {video_url}"
+            f"Filtered out (live stream, >400MB, or outside 2m-45m duration): {video_url}"
         )
     return dest
 
@@ -599,7 +598,6 @@ def pick_clips(
             "Write hook_banner, title, and description in punchy, natural English/Hinglish for high CTR.\n"
         )
 
-    multipart_rule = ""
     if allow_multipart:
         multipart_rule = (
             "MULTI-PART STORYTELLING OPTION: If this transcript contains a compelling continuous story "
@@ -800,4 +798,277 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         chunks = []
         buf = []
         for item in word_items:
-            if item
+            if item["end"] <= item["start"]:
+                continue
+            buf.append(item)
+            joined = " ".join(x["word"] for x in buf)
+            ends_phrase = item["word"][-1] in ".?!,;:"
+            if len(buf) >= 3 or len(joined) >= 18 or ends_phrase:
+                chunks.append({
+                    "start": buf[0]["start"],
+                    "end": buf[-1]["end"],
+                    "words": [x["word"] for x in buf],
+                })
+                buf = []
+        if buf:
+            chunks.append({
+                "start": buf[0]["start"],
+                "end": buf[-1]["end"],
+                "words": [x["word"] for x in buf],
+            })
+
+        for idx, ch in enumerate(chunks):
+            c_start = ch["start"]
+            next_start = chunks[idx + 1]["start"] if idx + 1 < len(chunks) else clip_len
+            c_end = min(next_start, max(ch["end"], c_start + 0.18))
+            if c_end <= c_start:
+                continue
+            styled_line = format_caption_line(ch["words"])
+            if styled_line:
+                events.append(f"Dialogue: 0,{fmt(c_start)},{fmt(c_end)},Default,,0,0,0,,{styled_line}")
+
+    ass_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
+
+
+def render_short(src_video: Path, ass_path: Path, out_mp4: Path, start: float, end: float) -> None:
+    """Full-screen 9:16 zoom-to-fill crop with burned-in clean sans-serif ASS overlays."""
+    duration = round(end - start, 2)
+    vf = (
+        f"scale=1080:1920:force_original_aspect_ratio=increase,"
+        f"crop=1080:1920,"
+        f"ass='{ass_path.as_posix()}'"
+    )
+    cmd = [
+        "ffmpeg", "-y",
+        "-ss", str(start),
+        "-t", str(duration),
+        "-i", str(src_video),
+        "-vf", vf,
+        "-map", "0:v:0", "-map", "0:a?",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "22",
+        "-c:a", "aac", "-b:a", "128k",
+        str(out_mp4),
+    ]
+    subprocess.run(cmd, check=True)
+
+
+def build_description(
+    summary: str,
+    creator: str = "",
+    source_url: str = "",
+    hashtags: list[str] | None = None,
+) -> str:
+    credit_name = creator.strip() or "the original creator"
+    tag_line = " ".join(hashtags or ["#Shorts"])
+    lines = [
+        summary.strip(),
+        "",
+        f"Credits: Original video by {credit_name}",
+    ]
+    if source_url.strip():
+        lines.append(f"Watch full video: {source_url.strip()}")
+    lines.extend([
+        "",
+        f"Copyright Disclaimer: All rights and credit for the original footage belong to {credit_name}. "
+        "This clip is shared under Fair Use (Section 107 of the Copyright Act 1976) for commentary, "
+        "education, and transformational highlight purposes. No copyright infringement is intended.",
+        "",
+        tag_line,
+    ])
+    return "\n".join(lines).strip()
+
+
+def upload_to_youtube(
+    mp4_path: Path,
+    title: str,
+    description: str,
+    creator: str = "",
+    source_url: str = "",
+    hashtags: list[str] | None = None,
+    default_audio_lang: str = "en",
+    privacy: str = "private",
+    publish_at_utc: str | None = None,
+) -> str:
+    dot = "."
+    token_endpoint = "https://oauth2" + dot + "googleapis" + dot + "com/token"
+    upload_scope = "https://www" + dot + "googleapis" + dot + "com/auth/youtube" + dot + "upload"
+
+    creds = Credentials(
+        token=None,
+        refresh_token=os.environ["YT_REFRESH_TOKEN"].strip(),
+        token_uri=token_endpoint,
+        client_id=os.environ["YT_CLIENT_ID"].strip(),
+        client_secret=os.environ["YT_CLIENT_SECRET"].strip(),
+        scopes=[upload_scope],
+    )
+    youtube = build("youtube", "v3", credentials=creds)
+
+    clean_tags = normalize_hashtags(hashtags, creator)
+    short_title = title if "#Shorts" in title else f"{title} #Shorts"
+    full_desc = build_description(
+        description, creator=creator, source_url=source_url, hashtags=clean_tags
+    )
+    api_tags = [t.lstrip("#") for t in clean_tags]
+    if creator and creator not in api_tags:
+        api_tags.append(creator)
+
+    status_body = {
+        "privacyStatus": "private" if publish_at_utc else privacy,
+        "selfDeclaredMadeForKids": False,
+    }
+    if publish_at_utc:
+        status_body["publishAt"] = publish_at_utc
+
+    body = {
+        "snippet": {
+            "title": short_title[:100],
+            "description": full_desc,
+            "tags": api_tags[:15],
+            "categoryId": "24",
+            "defaultAudioLanguage": default_audio_lang,
+        },
+        "status": status_body,
+    }
+
+    media = MediaFileUpload(str(mp4_path), mimetype="video/mp4", resumable=True)
+    request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
+    response = None
+    while response is None:
+        _, response = request.next_chunk()
+    return response["id"]
+
+
+def main() -> None:
+    raw_channels = os.environ.get("SOURCE_CHANNELS_JSON", "[]").strip()
+    channels = ensure_six_channels(json.loads(raw_channels))
+    state = load_state()
+    privacy = os.environ.get("YT_PRIVACY_STATUS", "public").strip() or "public"
+    cookies_path = prepare_cookies()
+
+    target_channel, active_slot = resolve_target_channel(channels, state)
+    creator_name = target_channel.get("creator", "").strip()
+
+    if not target_channel.get("channel_id", "").strip() and target_channel.get("handle"):
+        resolved_id = resolve_channel_id_from_handle(target_channel["handle"])
+        if not resolved_id:
+            print(f"ERROR: Could not resolve channel_id for {target_channel['handle']}.")
+            sys.exit(1)
+        target_channel["channel_id"] = resolved_id
+
+    lang_code, include_captions = get_creator_settings(target_channel)
+    min_sec, max_sec = get_target_clip_duration()
+    allow_multipart = is_multipart_creator(target_channel)
+
+    print(
+        f"Active Slot {active_slot} -> Creator: {creator_name} | Lang: {lang_code} | "
+        f"Captions: {include_captions} | Clip len: {min_sec}-{max_sec}s | Multi-part: {allow_multipart}"
+    )
+
+    candidates, used_mode = build_creator_candidate_queue(target_channel, state)
+    if not candidates:
+        print(f"No unprocessed videos found for {creator_name}")
+        sys.exit(1)
+
+    uploaded = False
+    for item in candidates:
+        vid_id = item["id"]
+        src_file = WORK_DIR / f"{vid_id}.mp4"
+        temp_files = [src_file]
+
+        try:
+            src_file = download_youtube_video(item["source_url"], src_file, cookies_path)
+            transcript = transcribe(
+                src_file, language=lang_code, need_word_timestamps=include_captions
+            )
+            if not transcript:
+                print(f"Skipping {vid_id}: empty transcript")
+                continue
+
+            clips = pick_clips(
+                transcript,
+                item.get("title", vid_id),
+                creator_name,
+                language=lang_code,
+                min_sec=min_sec,
+                max_sec=max_sec,
+                allow_multipart=allow_multipart,
+            )
+            if not clips:
+                print(f"Skipping {vid_id}: no valid clips returned")
+                continue
+
+            total_parts = len(clips)
+            for part_idx, clip in enumerate(clips, start=1):
+                start, end = float(clip["start"]), float(clip["end"])
+                if end <= start:
+                    continue
+
+                ass_path = WORK_DIR / f"{vid_id}_p{part_idx}.ass"
+                out_mp4 = WORK_DIR / f"{vid_id}_p{part_idx}_short.mp4"
+                temp_files.extend([ass_path, out_mp4])
+
+                build_ass(
+                    transcript,
+                    start,
+                    end,
+                    clip.get("hook_banner", ""),
+                    ass_path,
+                    include_captions=include_captions,
+                )
+                render_short(src_file, ass_path, out_mp4, start, end)
+
+                title = clip["title"]
+                if total_parts > 1 and f"part {part_idx}" not in title.lower():
+                    title = f"{title} (Part {part_idx}/{total_parts})"
+
+                publish_at = compute_publish_at_utc(active_slot, part_offset_hours=part_idx - 1)
+                yt_id = upload_to_youtube(
+                    out_mp4,
+                    title,
+                    clip["description"],
+                    creator=creator_name,
+                    source_url=item.get("source_url", ""),
+                    hashtags=clip.get("hashtags", []),
+                    default_audio_lang=lang_code,
+                    privacy=privacy,
+                    publish_at_utc=publish_at,
+                )
+                print(
+                    f"Uploaded Short ID: {yt_id} | Part {part_idx}/{total_parts} | "
+                    f"publishAt: {publish_at or 'immediate'} | Slot {active_slot} ({creator_name}) | Source: {vid_id}"
+                )
+
+            state["processed_ids"].append(vid_id)
+            state["last_slot"] = active_slot
+            if used_mode in ("recent_viral", "archive_viral"):
+                state["creator_tier_toggle"][target_channel["channel_id"].strip()] = used_mode
+            save_state(state)
+            uploaded = True
+            break
+        except Exception as exc:
+            err_msg = str(exc)
+            print(f"Skipping {vid_id} ({item.get('tier')}): {err_msg}")
+            low = err_msg.lower()
+            if "invalid_grant" in low or "unauthorized_client" in low or "token has been expired" in low:
+                write_auth_alert(err_msg)
+                print("ERROR: YT_REFRESH_TOKEN rejected by Google OAuth. Stopping immediately to prevent runaway loop.")
+                break
+            if "sign in to confirm" in low or "not a bot" in low:
+                print("ERROR: YT_COOKIES_TXT expired or rejected by YouTube. Stopping immediately.")
+                break
+            continue
+        finally:
+            for tmp in temp_files:
+                if tmp.exists():
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
+
+    if not uploaded:
+        print(f"ERROR: Could not upload any clip for {creator_name}.")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
