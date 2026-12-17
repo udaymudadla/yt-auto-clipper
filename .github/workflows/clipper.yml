@@ -11,14 +11,14 @@ on:
     - cron: "0 11 * * *"
     # Slot 4: 15:00 CET run -> publishAt 17:00 CET (MrBeast)
     - cron: "0 14 * * *"
-    # Slot 5: 18:00 CET run -> publishAt 20:00 CET (@AdvntrNest; Parts +1h each)
+    # Slot 5: 18:00 CET run -> publishAt 20:00 CET (@NASA; Parts +1h each)
     - cron: "0 17 * * *"
     # Slot 6: 20:00 CET run -> publishAt 22:00 CET (IShowSpeed)
     - cron: "0 19 * * *"
   workflow_dispatch:
     inputs:
       slot:
-        description: "Creator slot (auto, 1=Asmongold, 2=Payal, 3=Samay, 4=MrBeast, 5=@AdvntrNest, 6=IShowSpeed)"
+        description: "Creator slot (auto, 1=Asmongold, 2=Payal, 3=Samay, 4=MrBeast, 5=@NASA, 6=IShowSpeed)"
         required: false
         default: "auto"
 
