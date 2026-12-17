@@ -47,8 +47,8 @@ HINDI_NO_CAPTION_IDS = {
 STORYTELLING_MULTI_PART_HANDLES = {
     "UCAov2BBv1ZJav0c_yHEciAw",  # Samay Raina
     "samay raina",
-    "@advntrnest",
-    "advntrnest",
+    "@nasa",
+    "nasa",
 }
 
 # Cron triggers run ~2h ahead of exact Berlin publishAt targets so GitHub drift never delays uploads
@@ -57,7 +57,7 @@ SCHEDULE_TO_SLOT = {
     "0 8 * * *": 2,    # 09:00 CET run -> publishAt 11:00 CET (PAYAL GAMING)
     "0 11 * * *": 3,   # 12:00 CET run -> publishAt 14:00 CET (Samay Raina)
     "0 14 * * *": 4,   # 15:00 CET run -> publishAt 17:00 CET (MrBeast)
-    "0 17 * * *": 5,   # 18:00 CET run -> publishAt 20:00 CET (@AdvntrNest)
+    "0 17 * * *": 5,   # 18:00 CET run -> publishAt 20:00 CET (@NASA)
     "0 19 * * *": 6,   # 20:00 CET run -> publishAt 22:00 CET (IShowSpeed)
 }
 
@@ -67,15 +67,15 @@ SLOT_PUBLISH_TIME_BERLIN = {
     2: (11, 0),   # PAYAL GAMING
     3: (14, 0),   # Samay Raina (Parts: 14:00, 15:00, 16:00)
     4: (17, 0),   # MrBeast
-    5: (20, 0),   # @AdvntrNest (Parts: 20:00, 21:00, 22:00)
+    5: (20, 0),   # @NASA (Parts: 20:00, 21:00, 22:00)
     6: (22, 0),   # IShowSpeed
 }
 
-# Fallback Slot 5 entry for @AdvntrNest if not yet added to SOURCE_CHANNELS_JSON
-DEFAULT_ADVNTRNEST_ENTRY = {
+# Fallback Slot 5 entry for @NASA if not yet added to SOURCE_CHANNELS_JSON
+DEFAULT_SLOT5_ENTRY = {
     "slot": 5,
-    "creator": "AdvntrNest",
-    "handle": "@AdvntrNest",
+    "creator": "NASA",
+    "handle": "@NASA",
     "channel_id": "",
     "language": "en",
     "captions": True,
@@ -236,13 +236,13 @@ def prepare_cookies() -> Path | None:
 
 
 def ensure_six_channels(channels: list[dict]) -> list[dict]:
-    """Ensure @AdvntrNest is present in Slot 5 (and IShowSpeed in Slot 6) even before updating the secret."""
-    has_advntr = any(
-        "advntrnest" in str(c.get("creator", "")).lower()
-        or "advntrnest" in str(c.get("handle", "")).lower()
+    """Ensure @NASA is present in Slot 5 (and IShowSpeed in Slot 6) even before updating the secret."""
+    has_nasa = any(
+        "nasa" in str(c.get("creator", "")).lower()
+        or "nasa" in str(c.get("handle", "")).lower()
         for c in channels
     )
-    if has_advntr:
+    if has_nasa:
         return channels
 
     updated = []
@@ -255,9 +255,9 @@ def ensure_six_channels(channels: list[dict]) -> list[dict]:
             copy_ch["slot"] = 6
             updated.append(copy_ch)
 
-    adv_entry = dict(DEFAULT_ADVNTRNEST_ENTRY)
-    adv_entry["slot"] = 5
-    updated.append(adv_entry)
+    slot5_entry = dict(DEFAULT_SLOT5_ENTRY)
+    slot5_entry["slot"] = 5
+    updated.append(slot5_entry)
     updated.sort(key=lambda x: int(x.get("slot", 99)))
     return updated
 
@@ -860,6 +860,24 @@ def build_description(
 ) -> str:
     credit_name = creator.strip() or "the original creator"
     tag_line = " ".join(hashtags or ["#Shorts"])
+
+    if "nasa" in credit_name.lower():
+        lines = [
+            summary.strip(),
+            "",
+            "Video/Imagery Credit: NASA",
+        ]
+        if source_url.strip():
+            lines.append(f"Source: {source_url.strip()}")
+        lines.extend([
+            "",
+            "Note: NASA media is used for informational/educational purposes in accordance with NASA Media Usage Guidelines. "
+            "This channel is not affiliated with or endorsed by NASA.",
+            "",
+            tag_line,
+        ])
+        return "\n".join(lines).strip()
+
     lines = [
         summary.strip(),
         "",
