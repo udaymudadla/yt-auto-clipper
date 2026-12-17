@@ -2,20 +2,23 @@ name: Autonomous YouTube Short Clipper
 
 on:
   schedule:
-    # Slot 1: 08:07 AM CET (07:07 UTC) -> Asmongold TV
-    - cron: "7 7 * * *"
-    # Slot 2: 01:37 PM CET (12:37 UTC) -> PAYAL GAMING
-    - cron: "37 12 * * *"
-    # Slot 3: 04:37 PM CET (15:37 UTC) -> Samay Raina
-    - cron: "37 15 * * *"
-    # Slot 4: 08:07 PM CET (19:07 UTC) -> MrBeast
-    - cron: "7 19 * * *"
-    # Slot 5: 11:37 PM CET (22:37 UTC) -> IShowSpeed
-    - cron: "37 22 * * *"
+    # Triggers run ~2h early; exact Berlin publish time is enforced via YouTube status.publishAt
+    # Slot 1: 06:00 CET run -> publishAt 08:00 CET (Asmongold TV)
+    - cron: "0 5 * * *"
+    # Slot 2: 09:00 CET run -> publishAt 11:00 CET (PAYAL GAMING)
+    - cron: "0 8 * * *"
+    # Slot 3: 12:00 CET run -> publishAt 14:00 CET (Samay Raina; Parts +1h each)
+    - cron: "0 11 * * *"
+    # Slot 4: 15:00 CET run -> publishAt 17:00 CET (MrBeast)
+    - cron: "0 14 * * *"
+    # Slot 5: 18:00 CET run -> publishAt 20:00 CET (@AdvntrNest; Parts +1h each)
+    - cron: "0 17 * * *"
+    # Slot 6: 20:00 CET run -> publishAt 22:00 CET (IShowSpeed)
+    - cron: "0 19 * * *"
   workflow_dispatch:
     inputs:
       slot:
-        description: "Creator slot (auto = round-robin, 1=Asmongold, 2=Payal, 3=Samay, 4=MrBeast, 5=IShowSpeed)"
+        description: "Creator slot (auto, 1=Asmongold, 2=Payal, 3=Samay, 4=MrBeast, 5=@AdvntrNest, 6=IShowSpeed)"
         required: false
         default: "auto"
 
@@ -30,6 +33,7 @@ concurrency:
 jobs:
   clip-and-upload:
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -75,7 +79,7 @@ jobs:
             done
           fi
 
-      - name: Run clipper with self-healing retry
+      - name: Run clipper with timeout 900 + same-creator retry
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
@@ -88,17 +92,25 @@ jobs:
           YT_PRIVACY_STATUS: "public"
         run: |
           set +e
-          python clipper.py
+          timeout 900 python clipper.py
           EXIT_CODE=$?
           if [ $EXIT_CODE -ne 0 ]; then
             if [ -f work/cookie_alert.txt ] && grep -qi "rejected" work/cookie_alert.txt; then
               echo "Cookie authentication rejected — skipping retry until secret is refreshed."
               exit $EXIT_CODE
             fi
-            echo "First attempt failed (exit $EXIT_CODE). Cleaning temp media and retrying in 60s..."
+            if [ -f work/auth_alert.txt ]; then
+              echo "OAuth YT_REFRESH_TOKEN error detected — skipping retry until secret is refreshed."
+              exit $EXIT_CODE
+            fi
+            if [ $EXIT_CODE -eq 124 ]; then
+              echo "Attempt 1 hit the 15-minute timeout — retrying the exact same creator in 15s..."
+            else
+              echo "Attempt 1 failed (exit $EXIT_CODE) — cleaning temp media and retrying same creator in 15s..."
+            fi
             rm -f work/*.mp4 work/*.ass
-            sleep 60
-            python clipper.py
+            sleep 15
+            timeout 900 python clipper.py
             EXIT_CODE=$?
           fi
           exit $EXIT_CODE
@@ -115,7 +127,7 @@ jobs:
             gh issue create \
               --title "Action Required: Refresh YT_COOKIES_TXT" \
               --label "cookie-alert" \
-              --body "$MSG — Refresh YT_COOKIES_TXT in Settings -> Secrets and variables -> Actions using your dedicated Chrome profile on youtube.com/robots.txt, then close this issue."
+              --body "$MSG — Refresh YT_COOKIES_TXT in Settings -> Secrets and variables -> Actions, then close this issue."
           fi
 
       - name: Save processed state
