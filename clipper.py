@@ -435,43 +435,84 @@ def build_creator_candidate_queue(channel: dict, state: dict) -> tuple[list[dict
 
 
 def download_youtube_video(video_url: str, dest: Path, cookies_path: Path | None) -> Path:
+    """Multi-strategy yt-dlp downloader that bypasses most GitHub runner 403/SABR blocks."""
     dest.parent.mkdir(parents=True, exist_ok=True)
-    opts = {
-        "format": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best",
-        "merge_output_format": "mp4",
-        "outtmpl": str(dest),
-        "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
-        "sleep_requests": 2,
-        "max_filesize": 400 * 1024 * 1024,  # Skip anything larger than 400 MB
-        "match_filter": yt_dlp.utils.match_filter_func(
-            f"!is_live & duration >= {MIN_DURATION_SEC} & duration <= {MAX_DURATION_SEC}"
-        ),
-    }
+    has_cookies = bool(cookies_path and cookies_path.exists())
 
-    if cookies_path and cookies_path.exists():
-        opts["cookiefile"] = str(cookies_path)
-    else:
-        opts["extractor_args"] = {"youtube": {"player_client": ["mweb", "tv"]}}
+    strategies = []
+    if has_cookies:
+        strategies.extend([
+            {"use_cookies": True, "clients": ["web_safari", "ios", "mweb"], "label": "cookies+web_safari/ios"},
+            {"use_cookies": True, "clients": ["tv_embedded", "mweb"], "label": "cookies+tv_embedded"},
+        ])
+    strategies.extend([
+        {"use_cookies": False, "clients": ["ios", "android_vr", "tv"], "label": "no-cookies+ios/android_vr"},
+        {"use_cookies": False, "clients": ["mweb", "web_safari"], "label": "no-cookies+mweb"},
+    ])
 
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            ydl.download([video_url])
-    except Exception as exc:
-        msg = str(exc).lower()
-        if ("sign in to confirm" in msg or "not a bot" in msg) and cookies_path and cookies_path.exists():
-            write_cookie_alert(
-                "YouTube rejected `YT_COOKIES_TXT` with a bot-verification prompt during download. "
-                "Please export fresh cookies and update the `YT_COOKIES_TXT` secret."
+    last_exc = None
+    bot_rejected = False
+
+    for strat in strategies:
+        if dest.exists():
+            try:
+                dest.unlink()
+            except OSError:
+                pass
+
+        opts = {
+            "format": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720]/best",
+            "merge_output_format": "mp4",
+            "outtmpl": str(dest),
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "sleep_requests": 1,
+            "retries": 2,
+            "fragment_retries": 2,
+            "max_filesize": 400 * 1024 * 1024,  # Skip anything larger than 400 MB
+            "extractor_args": {"youtube": {"player_client": strat["clients"]}},
+            "match_filter": yt_dlp.utils.match_filter_func(
+                f"!is_live & duration >= {MIN_DURATION_SEC} & duration <= {MAX_DURATION_SEC}"
+            ),
+        }
+        if strat["use_cookies"] and cookies_path:
+            opts["cookiefile"] = str(cookies_path)
+
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([video_url])
+            if dest.exists() and dest.stat().st_size > 100_000:
+                print(f"Downloaded successfully via [{strat['label']}]")
+                return dest
+            # If no exception was thrown and file doesn't exist, it was cleanly filtered out
+            raise RuntimeError(
+                f"Filtered out (live stream, >400MB, or outside 2m-45m duration): {video_url}"
             )
-        raise
+        except Exception as exc:
+            msg = str(exc).lower()
+            last_exc = exc
+            if "filtered out" in msg or "live event will begin" in msg or "premiere" in msg:
+                raise
+            if "sign in to confirm" in msg or "not a bot" in msg:
+                if strat["use_cookies"]:
+                    bot_rejected = True
+                print(f"Strategy [{strat['label']}] hit bot check — trying next strategy...")
+                continue
+            if "403" in msg or "forbidden" in msg or "requested format is not available" in msg:
+                print(f"Strategy [{strat['label']}] hit 403/format error — trying next strategy...")
+                continue
+            print(f"Strategy [{strat['label']}] warning: {exc}")
+            continue
 
-    if not dest.exists():
-        raise RuntimeError(
-            f"Filtered out (live stream, >400MB, or outside 2m-45m duration): {video_url}"
+    if bot_rejected and not dest.exists():
+        write_cookie_alert(
+            "YouTube rejected `YT_COOKIES_TXT` with a bot-verification prompt during download. "
+            "Please export fresh cookies and update the `YT_COOKIES_TXT` secret."
         )
-    return dest
+    if last_exc:
+        raise last_exc
+    raise RuntimeError(f"All download strategies failed for {video_url}")
 
 
 def transcribe(
@@ -1070,9 +1111,6 @@ def main() -> None:
             if "invalid_grant" in low or "unauthorized_client" in low or "token has been expired" in low:
                 write_auth_alert(err_msg)
                 print("ERROR: YT_REFRESH_TOKEN rejected by Google OAuth. Stopping immediately to prevent runaway loop.")
-                break
-            if "sign in to confirm" in low or "not a bot" in low:
-                print("ERROR: YT_COOKIES_TXT expired or rejected by YouTube. Stopping immediately.")
                 break
             continue
         finally:
