@@ -467,13 +467,15 @@ def download_youtube_video(video_url: str, dest: Path, cookies_path: Path | None
             "noplaylist": True,
             "quiet": True,
             "no_warnings": True,
+            "ignoreerrors": True,
             "sleep_requests": 1,
-            "retries": 2,
-            "fragment_retries": 2,
+            "retries": 3,
+            "fragment_retries": 3,
+            "concurrent_fragment_downloads": 4,
             "max_filesize": 400 * 1024 * 1024,  # Skip anything larger than 400 MB
             "extractor_args": {"youtube": {"player_client": strat["clients"]}},
             "match_filter": yt_dlp.utils.match_filter_func(
-                f"!is_live & duration >= {MIN_DURATION_SEC} & duration <= {MAX_DURATION_SEC}"
+                f"!is_live & !was_live & live_status != 'is_upcoming' & duration >= {MIN_DURATION_SEC} & duration <= {MAX_DURATION_SEC}"
             ),
         }
         if strat["use_cookies"] and cookies_path:
@@ -487,7 +489,7 @@ def download_youtube_video(video_url: str, dest: Path, cookies_path: Path | None
                 return dest
             # If no exception was thrown and file doesn't exist, it was cleanly filtered out
             raise RuntimeError(
-                f"Filtered out (live stream, >400MB, or outside 2m-45m duration): {video_url}"
+                f"Filtered out (live/upcoming stream, >400MB, or outside 2m-45m duration): {video_url}"
             )
         except Exception as exc:
             msg = str(exc).lower()
@@ -606,7 +608,6 @@ def heuristic_fallback_clip(
     return [{
         "start": start_t,
         "end": end_t,
-        "hook_banner": "WAIT FOR THE ENDING",
         "title": clean_title,
         "description": f"Unmissable highlight moment from {creator_name}. Watch till the end for the best reaction.",
         "hashtags": [creator_tag, "#Highlights", "#ViralShorts", "#Trending", "#MustWatch", "#Shorts"],
@@ -636,7 +637,7 @@ def pick_clips(
         lang_rule = (
             "IMPORTANT: The transcript is in the creator's native language (Hindi/Hinglish). "
             "Judge comedy punchlines, crowd reactions, gaming clutches, and 'wow' moments directly in Hindi/Hinglish—do NOT prefer English lines over Hindi lines. "
-            "Write hook_banner, title, and description in punchy, natural English/Hinglish for high CTR.\n"
+            "Write title and description in punchy, natural English/Hinglish for high CTR.\n"
         )
 
     if allow_multipart:
@@ -664,7 +665,6 @@ Return ONLY valid JSON matching this schema:
     {{
       "start": 10.0,
       "end": 52.5,
-      "hook_banner": "4 TO 6 WORD CURIOSITY HEADLINE",
       "title": "Punchy High-CTR Short Title",
       "description": "2-sentence engaging summary of the key moment.",
       "hashtags": ["#SpecificTopicTag", "#ActionOrEmotionTag", "#CreatorTag", "#NicheCommunityTag", "#ViralShorts", "#Trending", "#Shorts"]
@@ -771,7 +771,6 @@ def build_ass(
     transcript: list[dict],
     start: float,
     end: float,
-    hook_banner: str,
     ass_path: Path,
     include_captions: bool = True,
 ) -> None:
@@ -786,7 +785,7 @@ def build_ass(
 
     clip_len = max(0.1, end - start)
     font_name = ensure_caption_font()
-    # BorderStyle=1 on BOTH styles -> crisp extra-bold outline + drop shadow with NO black background box
+    # BorderStyle=1 -> crisp extra-bold outline + drop shadow with NO black background box
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
@@ -797,15 +796,11 @@ ScaledBorderAndShadow: yes
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Default,{font_name},70,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0.5,0,1,5.5,2.5,2,70,70,420,1
-Style: HookBanner,{font_name},56,&H0018D8FF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,1.0,0,1,5.0,2.5,8,80,80,260,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     events = []
-    clean_banner = hook_banner.strip().upper().replace("{", "(").replace("}", ")")
-    if clean_banner:
-        events.append(f"Dialogue: 1,0:00:00.00,{fmt(clip_len)},HookBanner,,0,0,0,,{clean_banner}")
 
     if include_captions:
         word_items = []
@@ -872,7 +867,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 
 def render_short(src_video: Path, ass_path: Path, out_mp4: Path, start: float, end: float) -> None:
-    """Full-screen 9:16 zoom-to-fill crop with burned-in clean sans-serif ASS overlays."""
+    """Full-screen 9:16 zoom-to-fill crop with burned-in clean sans-serif ASS captions."""
     duration = round(end - start, 2)
     vf = (
         f"scale=1080:1920:force_original_aspect_ratio=increase,"
@@ -1070,7 +1065,6 @@ def main() -> None:
                     transcript,
                     start,
                     end,
-                    clip.get("hook_banner", ""),
                     ass_path,
                     include_captions=include_captions,
                 )
