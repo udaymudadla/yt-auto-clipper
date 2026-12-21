@@ -467,7 +467,6 @@ def download_youtube_video(video_url: str, dest: Path, cookies_path: Path | None
             "noplaylist": True,
             "quiet": True,
             "no_warnings": True,
-            "ignoreerrors": True,
             "sleep_requests": 1,
             "retries": 3,
             "fragment_retries": 3,
